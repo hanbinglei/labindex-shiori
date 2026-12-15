@@ -41,3 +41,15 @@ config.yaml
 
 # Environment
 .env
+
+# Local database sidecars, backups, generated archives and credentials
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3-*
+*.bak
+*.dump
+*.zip
+dumps/
+snapshots/
+.env.*

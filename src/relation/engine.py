@@ -1,13 +1,13 @@
 """
 LabIndex Shiori — 研究关联推算引擎（M10）
 
-五层关联判定规则（严格按优先级实现）：
+六层关联判定规则（编号 = calculate_all 中的执行顺序，确定性优先）：
   1. citation（决定性/确定）：B的论文引用了本研究室A的论文
   2. title_succession（决定性/确定）：标题含明确承接表述（その2等），且找到对应前序
   3. bibliographic_coupling（决定性或候选）：共享参考文献数 ≥ 阈值
-  4. intro_similarity（提示性/候选）：序论 TF-IDF 文本相似度
-  5. keyword（提示性/候选）：关键词重合度超过阈值（降级为最弱）
-  6. title_similarity（提示性/候选）：标题核心词重叠但无承接标识
+  4. keyword（提示性/候选）：关键词重合度超过阈值（最弱，已降级）
+  5. title_similarity（提示性/候选）：标题核心词重叠但无承接标识（默认关闭）
+  6. intro_similarity（提示性/候选）：序论 TF-IDF 文本相似度（候选主力）
 
 设计原则：
   - 只读：仅读取数据库，不碰文件
@@ -21,11 +21,18 @@ import logging
 import math
 import re
 import sqlite3
+from contextlib import closing
 import time
 from collections import defaultdict, Counter
+from functools import lru_cache
 from typing import Dict, List, Optional, Set, Tuple
 
 from src.config import AppConfig
+from src.database.schema import clear_intro, EFFECTIVE_DOCUMENTS, VISIBLE_DOCUMENT_IDS, normalize_year
+from src.relation import citations, upgrade
+from src.relation.direction import auto_views, overlay_view
+from src.parser.reference_extractor import reference_evidence
+from src.parser.text_cleaning import clean_intro_text, is_meaningful_intro
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +71,8 @@ class RelationEngine:
     RELATION_TYPES = {"citation", "title_succession", "keyword", "title_similarity",
                       "intro_similarity", "bibliographic_coupling"}
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, *, quiet=False):
+        self._quiet = quiet
         self.config = config
         self._conn: Optional[sqlite3.Connection] = None
         self._stats = {
@@ -90,14 +98,23 @@ class RelationEngine:
         """
         全量关联推算：
         1. 清空 auto_relations 表
-        2. 应用四层规则
+        2. 应用六层规则
         3. 人工确认的保留，人工拒绝的不重建
         """
+        with closing(sqlite3.connect(self.config.database.path, timeout=60)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            return self.rebuild_in_transaction(conn)
+
+    def rebuild_in_transaction(self, conn, *, upgrading=False):
+        """与人工修正同事务更新，失败时由调用方一起回滚。"""
+        if not conn.in_transaction:
+            raise ValueError("需要调用方开启事务")
+        if not upgrading:
+            upgrade.require_current(conn, self.config)
+        conn.execute("UPDATE library_state SET relation_rules=? WHERE id=1", (upgrade.fingerprint(self.config),))
         self._reset()
-
-        self._conn = sqlite3.connect(self.config.database.path)
-        self._conn.row_factory = sqlite3.Row
-
+        self._conn = conn
         try:
             # 清空机器关联（但保留被人工 confirm 的）
             self._clear_recomputable()
@@ -106,13 +123,14 @@ class RelationEngine:
             docs = self._load_all_docs()
 
             if len(docs) < 2:
+                self._calc_citation()
                 self._print("⚠️ 文档数不足 2，无法计算关联")
                 return self._stats
 
             self._print(f"📊 载入 {len(docs)} 篇文档，开始推算...")
 
             # --- 规则1: 参考文献引用（citation）---
-            self._calc_citation(docs)
+            self._calc_citation()
 
             # --- 规则2: 标题承接（title_succession）---
             self._calc_title_succession(docs)
@@ -132,108 +150,134 @@ class RelationEngine:
             if self.config.relation.intro_similarity_enabled:
                 self._calc_intro_similarity(docs)
 
-            self._conn.commit()
             self._print_summary()
 
-        except Exception as e:
-            self._conn.rollback()
-            self._print(f"❌ 关联推算失败: {e}", err=True)
-            raise
+            return self._stats
         finally:
-            if self._conn:
-                self._conn.close()
-                self._conn = None
-
-        return self._stats
+            self._conn = None
 
     def get_relations_for_doc(self, file_id: int) -> List[Dict]:
         """
-        查询指定文档的所有关联（合并 auto + overlay）
+        查询指定文档的所有关联：六层机器关联（auto_relations，已排除人工 reject）
+        + 人工关联（overlay_relations）。附带目标文档的标题/文件名/研究者/年度，
+        按可信度排序（确定优先），并过滤掉已删除/被排除的目标。
 
         Returns:
             list of dict: {
-                "target_id": int,
-                "relation_type": str,
-                "confidence": str,
-                "detail": dict or None,
-                "source": "auto" or "overlay",
+                "target_id", "target_title", "target_filename",
+                "target_researcher", "target_year",
+                "relation_type", "confidence" ('确定'/'候选'),
+                "detail" (dict|str|None), "source" ('auto'|'overlay'),
+                "direction" ('cites'/'cited_by'/'unknown'/None，相对 file_id),
+                "citing_file_id", "cited_file_id" (int|None；互引返回两项),
             }
         """
-        conn = sqlite3.connect(self.config.database.path)
-        conn.row_factory = sqlite3.Row
+        conn = citations.read_snapshot(self.config.database.path, self.config.relation)
+        if not conn.execute("""SELECT 1 FROM auto_files f WHERE id=? AND status='active'
+                            AND NOT EXISTS (SELECT 1 FROM overlay_exclusions WHERE file_id=f.id)""",
+                            (file_id,)).fetchone():
+            conn.close()
+            return []
+        raw: List[Dict] = []
 
-        results = []
-
-        # 1. auto_relations（排除被 reject 的）
+        # 1. auto_relations（双向，排除被 reject 的）
         rows = conn.execute("""
-            SELECT a.target_file_id, a.relation_type, a.confidence, a.detail
-            FROM auto_relations a
-            WHERE a.source_file_id = ?
+            SELECT CASE WHEN a.source_file_id = ? THEN a.target_file_id ELSE a.source_file_id END AS other_id,
+                   a.relation_type, a.confidence, a.detail
+            FROM expanded_relations a
+            WHERE (a.source_file_id = ? OR a.target_file_id = ?)
               AND NOT EXISTS (
                   SELECT 1 FROM overlay_relation_actions o
                   WHERE o.source_file_id = a.source_file_id
                     AND o.target_file_id = a.target_file_id
                     AND o.relation_type = a.relation_type
-                    AND o.action = 'reject'
-              )
-            UNION
-            SELECT a.source_file_id, a.relation_type, a.confidence, a.detail
-            FROM auto_relations a
-            WHERE a.target_file_id = ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM overlay_relation_actions o
-                  WHERE o.source_file_id = a.source_file_id
-                    AND o.target_file_id = a.target_file_id
-                    AND o.relation_type = a.relation_type
-                    AND o.action = 'reject'
-              )
-        """, (file_id, file_id)).fetchall()
-
-        for r in rows:
-            results.append({
-                "target_id": r["target_file_id"],
-                "relation_type": r["relation_type"],
-                "confidence": r["confidence"],
-                "detail": json.loads(r["detail"]) if r["detail"] else None,
-                "source": "auto",
-            })
-
-        # 2. overlay_relations（人工建的）
-        rows = conn.execute("""
-            SELECT
-                CASE WHEN file_id_a = ? THEN file_id_b ELSE file_id_a END AS target_id,
-                relation_type, '确定' AS confidence, note AS detail
-            FROM overlay_relations
-            WHERE file_id_a = ? OR file_id_b = ?
+                    AND o.action = 'reject')
         """, (file_id, file_id, file_id)).fetchall()
-
         for r in rows:
-            results.append({
-                "target_id": r["target_id"],
+            raw.extend({
+                "target_id": r["other_id"],
                 "relation_type": r["relation_type"],
                 "confidence": r["confidence"],
-                "detail": r["detail"],
+                "source": "auto",
+                **view,
+            } for view in auto_views(r, file_id))
+
+        # 2. overlay_relations（人工建的，视为确定）
+        rows = conn.execute(f"""
+            SELECT CASE WHEN file_id_a = ? THEN file_id_b ELSE file_id_a END AS other_id,
+                   *
+            FROM overlay_relations
+            WHERE (file_id_a = ? OR file_id_b = ?) AND file_id_a < file_id_b
+              AND file_id_a IN ({VISIBLE_DOCUMENT_IDS}) AND file_id_b IN ({VISIBLE_DOCUMENT_IDS})
+        """, (file_id, file_id, file_id)).fetchall()
+        for r in rows:
+            raw.append({
+                "target_id": r["other_id"],
+                **overlay_view(r, file_id),
+                "confidence": "确定",
+                "detail": r["note"],
                 "source": "overlay",
             })
 
+        if not raw:
+            conn.close()
+            return []
+
+        # 3. 批量取目标文档信息（overlay 优先；排除 deleted/excluded）
+        target_ids = sorted({x["target_id"] for x in raw})
+        citing_entries = [x["detail"] for x in raw if x["relation_type"] == "citation"
+                          and isinstance(x["detail"], dict) and "candidates" in x["detail"]
+                          and x["detail"].get("reference_file_id") == file_id]
+        target_ids = sorted(set(target_ids).union(c["id"] for e in citing_entries for c in e["candidates"]))
+        placeholders = ",".join("?" * len(target_ids))
+        info: Dict[int, Dict] = {}
+        for r in conn.execute(f"""
+            SELECT id, filename, title, researcher, academic_year FROM ({EFFECTIVE_DOCUMENTS})
+            WHERE id IN ({placeholders})
+        """, target_ids).fetchall():
+            info[r["id"]] = {
+                "title": r["title"], "filename": r["filename"],
+                "researcher": r["researcher"], "academic_year": normalize_year(r["academic_year"]),
+            }
+        rejected = {r[0] for r in conn.execute("""
+            SELECT CASE WHEN source_file_id=? THEN target_file_id ELSE source_file_id END
+            FROM overlay_relation_actions WHERE relation_type='citation' AND action='reject'
+            AND (source_file_id=? OR target_file_id=?)""", (file_id, file_id, file_id))}
+        for entry in citing_entries:
+            entry["candidates"] = [c for c in entry["candidates"] if c["id"] in info and c["id"] not in rejected]
         conn.close()
+
+        # 4. 组装 + 过滤不可见目标
+        results: List[Dict] = []
+        for x in raw:
+            meta = info.get(x["target_id"])
+            if not meta:
+                continue  # 目标已删除/被排除
+            x["target_title"] = meta["title"]
+            x["target_filename"] = meta["filename"]
+            x["target_researcher"] = meta["researcher"]
+            x["target_year"] = meta["academic_year"]
+            results.append(x)
+
+        # 5. 排序：确定优先，再按关联类型（决定性在前）
+        _conf_rank = {"确定": 0, "確定": 0, "候选": 1, "候補": 1}
+        _type_rank = {"citation": 0, "title_succession": 1, "bibliographic_coupling": 2,
+                      "intro_similarity": 3, "keyword": 4, "title_similarity": 5}
+        results.sort(key=lambda r: (_conf_rank.get(r["confidence"], 2),
+                                    _type_rank.get(r["relation_type"], 9)))
         return results
 
-    def get_all_relations(self) -> List[Dict]:
-        """获取所有机器推算的关联（供 M11 使用）"""
-        conn = sqlite3.connect(self.config.database.path)
-        conn.row_factory = sqlite3.Row
-
-        rows = conn.execute("""
+    def get_all_relations(self, include_overlay: bool = False) -> List[Dict]:
+        """返回文件对及证据。direction 相对 source_file_id，互引共用行 ID。"""
+        conn = citations.read_snapshot(self.config.database.path, self.config.relation)
+        rows = conn.execute(f"""
             SELECT a.id, a.source_file_id, a.target_file_id,
                    a.relation_type, a.confidence, a.detail,
-                   sf.filename AS src_filename, tf.filename AS tgt_filename,
+                   sm.filename AS src_filename, tm.filename AS tgt_filename,
                    sm.title AS src_title, tm.title AS tgt_title
-            FROM auto_relations a
-            JOIN auto_files sf ON sf.id = a.source_file_id
-            JOIN auto_files tf ON tf.id = a.target_file_id
-            LEFT JOIN auto_metadata sm ON sm.file_id = a.source_file_id
-            LEFT JOIN auto_metadata tm ON tm.file_id = a.target_file_id
+            FROM expanded_relations a
+            JOIN ({EFFECTIVE_DOCUMENTS}) sm ON sm.id = a.source_file_id
+            JOIN ({EFFECTIVE_DOCUMENTS}) tm ON tm.id = a.target_file_id
             WHERE NOT EXISTS (
                 SELECT 1 FROM overlay_relation_actions o
                 WHERE o.source_file_id = a.source_file_id
@@ -246,20 +290,158 @@ class RelationEngine:
 
         results = []
         for r in rows:
-            results.append({
+            results.extend({
                 "id": r["id"],
                 "source_file_id": r["source_file_id"],
                 "target_file_id": r["target_file_id"],
                 "relation_type": r["relation_type"],
                 "confidence": r["confidence"],
-                "detail": json.loads(r["detail"]) if r["detail"] else None,
+                "source": "auto",
+                **view,
                 "source_title": r["src_title"],
                 "target_title": r["tgt_title"],
                 "source_filename": r["src_filename"],
                 "target_filename": r["tgt_filename"],
-            })
+            } for view in auto_views(r, r["source_file_id"]))
+        if include_overlay:
+            for r in conn.execute(f"""
+                SELECT o.*, sm.filename AS src_filename, tm.filename AS tgt_filename,
+                       sm.title AS src_title, tm.title AS tgt_title
+                FROM overlay_relations o
+                JOIN ({EFFECTIVE_DOCUMENTS}) sm ON sm.id = o.file_id_a
+                JOIN ({EFFECTIVE_DOCUMENTS}) tm ON tm.id = o.file_id_b
+                WHERE o.file_id_a < o.file_id_b
+            """):
+                results.append({
+                    "id": r["id"], "source": "overlay",
+                    "source_file_id": r["file_id_a"], "target_file_id": r["file_id_b"],
+                    "source_filename": r["src_filename"], "target_filename": r["tgt_filename"],
+                    "source_title": r["src_title"], "target_title": r["tgt_title"],
+                    "confidence": "确定", "detail": r["note"],
+                    **overlay_view(r, r["file_id_a"]),
+                })
         conn.close()
         return results
+
+    def get_researcher_profile(self, name: str) -> Dict:
+        """
+        汇总一名研究者的「研究经纬」：历年文档 + 师承/后辈/同辈关系。
+
+        - 文档：该研究者名下所有 active 文档（overlay 优先），按 academic_year 分组。
+        - 传承：从 auto_relations（六层关联，已排除人工 reject）里，取一端属于此人、
+          另一端属于他人的边，映射到研究者级。引用按实际引用方区分，旧引用归入 unknown。
+          其他关联保留原有学年度分组。
+
+        只读：仅查询数据库。返回结构对 jsonify 友好（无 set）。
+        """
+        conn = sqlite3.connect(self.config.database.path)
+        conn.row_factory = sqlite3.Row
+
+        # 1) 该研究者名下文档（overlay 优先 researcher/title/year/subtopic）
+        my_docs = conn.execute(f"""
+            SELECT id, filename, extension, title, academic_year, subtopic, year, degree, doc_type, ref_count
+            FROM ({EFFECTIVE_DOCUMENTS}) WHERE researcher = ? ORDER BY academic_year, doc_type
+        """, (name,)).fetchall()
+        file_to_node = {
+            r["id"]: (r["researcher"], normalize_year(r["academic_year"]))
+            for r in conn.execute(f"SELECT id, researcher, academic_year FROM ({EFFECTIVE_DOCUMENTS})")
+        }
+        conn.close()
+
+        # 3) 聚合文档：按学年度分组 + 收集学位/子主题/年份
+        my_file_ids = set()
+        years_map: Dict[Optional[int], List[Dict]] = {}
+        subtopics: Set[str] = set()
+        degree = None
+        _deg_rank = {"D": 3, "M": 2, "B": 1}
+        for d in my_docs:
+            my_file_ids.add(d["id"])
+            y = normalize_year(d["academic_year"])
+            years_map.setdefault(y, []).append({
+                "id": d["id"],
+                "title": d["title"] or d["filename"],
+                "doc_type": d["doc_type"],
+                "extension": d["extension"],
+                "year": normalize_year(d["year"]),
+                "ref_count": d["ref_count"] or 0,
+            })
+            if d["degree"] and _deg_rank.get(d["degree"], 0) > _deg_rank.get(degree, 0):
+                degree = d["degree"]
+            if d["subtopic"]:
+                for s in str(d["subtopic"]).split(","):
+                    s = s.strip()
+                    if s:
+                        subtopics.add(s)
+
+        documents = [
+            {"academic_year": y, "items": items}
+            for y, items in sorted(years_map.items(), key=lambda kv: (kv[0] is None, kv[0]))
+        ]
+
+        # 4) 传承：遍历六层关联，取跨研究者的边，按年度分上下游
+        preds: Dict[Tuple, Dict] = {}
+        succs: Dict[Tuple, Dict] = {}
+        peers: Dict[Tuple, Dict] = {}
+        unknown: Dict[Tuple, Dict] = {}
+        for e in self.get_all_relations(include_overlay=True):
+            s_fid, t_fid = e["source_file_id"], e["target_file_id"]
+            s_in, t_in = s_fid in my_file_ids, t_fid in my_file_ids
+            if s_in == t_in:
+                continue  # 两端都属于他（自身内部）或都不属于（无关）→ 跳过
+            my_fid = s_fid if s_in else t_fid
+            other_fid = t_fid if s_in else s_fid
+            other_res, other_year = file_to_node.get(other_fid, (None, None))
+            if not other_res or other_res == name:
+                continue
+            my_year = file_to_node.get(my_fid, (None, None))[1]
+            bucket = peers
+            if e["direction"] == "unknown":
+                bucket = unknown
+            elif e["citing_file_id"] is not None:
+                bucket = preds if e["citing_file_id"] == my_fid else succs
+            elif other_year is not None and my_year is not None:
+                if other_year < my_year:
+                    bucket = preds
+                elif other_year > my_year:
+                    bucket = succs
+            key = (other_res, other_year)
+            rec = bucket.get(key)
+            if rec is None:
+                rec = {"researcher": other_res, "academic_year": other_year, "relations": set()}
+                bucket[key] = rec
+            kind = e["relation_type"]
+            if kind in ("cites", "cited_by"):
+                kind = "cites" if e["citing_file_id"] == my_fid else "cited_by"
+            detail = e.get("detail")
+            status = detail.get("status", "") if kind == "citation" and isinstance(detail, dict) else ""
+            rec["relations"].add((kind, e["confidence"], status))
+
+        def _finalize(bucket: Dict[Tuple, Dict]) -> List[Dict]:
+            out = []
+            for rec in bucket.values():
+                out.append({
+                    "researcher": rec["researcher"],
+                    "academic_year": rec["academic_year"],
+                    "relations": [{"type": rt, "confidence": cf, "citation_status": status or None}
+                                  for rt, cf, status in sorted(rec["relations"])],
+                })
+            out.sort(key=lambda r: (r["academic_year"] is None, r["academic_year"], r["researcher"]))
+            return out
+
+        return {
+            "researcher": name,
+            "degree": degree,
+            "doc_count": len(my_file_ids),
+            "years": sorted([y for y in years_map.keys() if y is not None]),
+            "subtopics": sorted(subtopics),
+            "documents": documents,
+            "lineage": {
+                "predecessors": _finalize(preds),
+                "successors": _finalize(succs),
+                "peers": _finalize(peers),
+                "unknown": _finalize(unknown),
+            },
+        }
 
     # ============================================================
     # 内部方法
@@ -275,6 +457,7 @@ class RelationEngine:
         """
         清空可重新计算的机器关联（保留被人工 confirm 的）
         """
+        clear_intro(self._conn)
         # 删除未被人工确认的 auto_relations
         self._conn.execute("""
             DELETE FROM auto_relations
@@ -290,16 +473,7 @@ class RelationEngine:
 
     def _load_all_docs(self) -> List[Dict]:
         """加载所有 active 文档的元数据"""
-        rows = self._conn.execute("""
-            SELECT f.id, f.filename, f.path,
-                   m.title, m.keywords, m.authors, m.year, m.academic_year,
-                   m.degree, m.doc_type, m.researcher,
-                   m.references_text, m.abstract, m.extra_metadata
-            FROM auto_files f
-            JOIN auto_metadata m ON f.id = m.file_id
-            WHERE f.status = 'active'
-            ORDER BY f.id
-        """).fetchall()
+        rows = self._conn.execute(f"SELECT * FROM ({EFFECTIVE_DOCUMENTS}) ORDER BY id")
 
         docs = []
         for r in rows:
@@ -337,11 +511,12 @@ class RelationEngine:
                 "id": r["id"],
                 "title": r["title"] or "",
                 "filename": r["filename"],
-                "keywords": [k.lower() for k in kw],
+                "keywords": [k.lower() for k in kw if isinstance(k, str)],
                 "keywords_raw": kw,
                 "authors": r["authors"],
-                "year": r["year"],
-                "academic_year": r["academic_year"],
+                "year": normalize_year(r["year"]),
+                "academic_year": normalize_year(r["academic_year"]),
+                "doc_type": r["doc_type"] or "",
                 "researcher": r["researcher"],
                 "references_text": refs,
                 "abstract": r["abstract"] or "",
@@ -353,94 +528,9 @@ class RelationEngine:
     # 规则1: 参考文献引用（citation）
     # ============================================================
 
-    def _calc_citation(self, docs: List[Dict]):
-        """
-        规则1: 参考文献引用 → 决定性关联
-
-        对每篇有参考文献的文档，尝试在已入库文档的标题中找匹配。
-        匹配策略（按优先级）：
-          a) 标题完全匹配（去除标点符号后）
-          b) 标题包含关键片段匹配
-        """
-        # 建立标题索引（去标点化）
-        title_db = {}
-        for d in docs:
-            title = d["title"].strip()
-            if not title:
-                continue
-            clean_title = self._clean_title(title)
-            title_db[d["id"]] = {
-                "original": title,
-                "clean": clean_title,
-                "short_clean": self._shorten_title(clean_title),
-            }
-
-        threshold = self.config.relation.citation_title_similarity_threshold
-        min_len = self.config.relation.citation_min_title_match_len
-
-        counted = 0
-
-        for doc in docs:
-            refs = doc["references_text"]
-            if not refs:
-                continue
-
-            for ref_text in refs:
-                ref_text = str(ref_text).strip()
-                if not ref_text:
-                    continue
-                ref_clean = self._clean_title(ref_text)
-
-                if len(ref_clean) < min_len:
-                    continue
-
-                # 尝试匹配每篇文档的标题
-                best_match_id = None
-                best_score = 0.0
-
-                for tid, tinfo in title_db.items():
-                    if tid == doc["id"]:
-                        continue  # 不自引用
-
-                    # 方法1: 精确包含匹配
-                    clean = tinfo["clean"]
-                    if ref_clean == clean:
-                        best_score = 1.0
-                        best_match_id = tid
-                        break
-
-                    # 方法2: 包含匹配（参考文献字符串包含目标标题）
-                    if ref_clean and clean and clean in ref_clean:
-                        # 如果标题完整出现在参考文献中，直接设 score=1.0
-                        # 因为参考文献通常含作者名+年份等信息，比标题长得多
-                        if len(clean) >= min_len:
-                            best_score = 1.0
-                            best_match_id = tid
-                            break
-                        score = len(clean) / max(len(ref_clean), 1)
-                        if score > best_score:
-                            best_score = score
-                            best_match_id = tid
-
-                    # 方法3: 短标题包含匹配
-                    short = tinfo["short_clean"]
-                    if short and len(short) >= min_len and short in ref_clean:
-                        score = len(short) / max(len(ref_clean), 1) * 0.9
-                        if score > best_score:
-                            best_score = score
-                            best_match_id = tid
-
-                if best_match_id is not None and best_score >= threshold:
-                    self._insert_relation(
-                        doc["id"], best_match_id,
-                        relation_type="citation",
-                        confidence="确定",
-                        detail={"matched_ref": ref_text[:200], "score": round(best_score, 2)},
-                    )
-                    counted += 1
-
-        self._stats["citation"] = counted
-        self._print(f"  📖 引用关联: {counted} 条")
+    def _calc_citation(self):
+        self._stats["citation"] = citations.rebuild(self._conn, self.config.relation)
+        self._print(f"  📖 引用关联: {self._stats['citation']} 条")
 
     # ============================================================
     # 规则2: 标题承接（title_succession）
@@ -503,7 +593,7 @@ class RelationEngine:
                 successor_type: 匹配到的承接标识（如 'その2'）
             若无承接标识，返回 (None, None)
         """
-        for i, (suc_re, pre_re) in enumerate(zip(self._succession_res, self._predecessor_res)):
+        for suc_re in self._succession_res:
             m = suc_re.search(title)
             if m:
                 # 去掉匹配到的承接标识，得到基干标题
@@ -613,10 +703,9 @@ class RelationEngine:
                 continue
             fingerprints = set()
             for raw_ref in refs:
-                if not raw_ref:
+                text = reference_evidence(raw_ref)
+                if not text:
                     continue
-                # 清理参考文件字符串
-                text = raw_ref.strip()
                 # 去掉前缀序号
                 for pat in strip_pats:
                     text = pat.sub("", text).strip()
@@ -677,7 +766,7 @@ class RelationEngine:
 
     def _calc_keyword_overlap(self, docs: List[Dict]):
         """
-        规则3: 关键词重合 → 候选关联
+        规则4: 关键词重合 → 候选关联
 
         对每对文档（排除已有更强关联的），计算关键词 Jaccard 相似度。
         """
@@ -727,12 +816,12 @@ class RelationEngine:
         self._print(f"  🏷️ 关键词关联: {counted} 条")
 
     # ============================================================
-    # 规则4: 标题相似（title_similarity）
+    # 规则5: 标题相似（title_similarity）
     # ============================================================
 
     def _calc_title_similarity(self, docs: List[Dict]):
         """
-        规则4: 标题措辞相似 → 候选关联
+        规则5: 标题措辞相似 → 候选关联
 
         对每对无更强关联的文档，计算标题核心词重叠率。
         """
@@ -742,6 +831,9 @@ class RelationEngine:
         # 已有任何关联的 pair 跳过
         existing_all = self._get_existing_all_pairs()
 
+        # 每个题名只需解析一次，避免在所有文件对之间重复分词和正则匹配。
+        features = {title: (self._extract_succession_info(title)[0], self._extract_core_words(title))
+                    for title in {doc["title"] for doc in docs} if title}
         for i in range(len(docs)):
             for j in range(i + 1, len(docs)):
                 d1, d2 = docs[i], docs[j]
@@ -757,14 +849,11 @@ class RelationEngine:
                     continue
 
                 # 跳过标题承接的基干标题匹配（那归规则2）
-                base1, _ = self._extract_succession_info(title1)
-                base2, _ = self._extract_succession_info(title2)
+                base1, words1 = features[title1]
+                base2, words2 = features[title2]
                 if base1 and base2 and self._titles_match(base1, base2):
                     existing_all.add(pair)
                     continue
-
-                words1 = self._extract_core_words(title1)
-                words2 = self._extract_core_words(title2)
 
                 if not words1 or not words2:
                     continue
@@ -790,12 +879,12 @@ class RelationEngine:
         self._print(f"  📝 标题相似: {counted} 条")
 
     # ============================================================
-    # 规则5: 序论 TF-IDF 相似（intro_similarity）
+    # 规则6: 序论 TF-IDF 相似（intro_similarity）
     # ============================================================
 
     def _calc_intro_similarity(self, docs: List[Dict]):
         """
-        规则5: 序论 TF-IDF 文本相似度 → 候选关联
+        规则6: 序论 TF-IDF 文本相似度 → 候选关联
 
         使用字符 n-gram（1~3）将每篇文档的序论文本拆分为特征向量，
         计算 TF-IDF + 余弦相似度。纯统计方法，不依赖任何 AI/嵌入。
@@ -821,9 +910,13 @@ class RelationEngine:
                 continue
             key = (researcher, year)
 
-            # 提取当前文档的文本
-            intro = (d.get("extra_metadata") or {}).get("intro_text", "")
-            raw_text = intro or (d.get("abstract", "") or "")
+            # 提取并清洗文本（剔除数据库水印/导航/页脚噪声，M13）
+            # 仅当清洗后仍是有意义的日文序论时才采用 intro，否则退回清洗过的 abstract
+            intro_raw = (d.get("extra_metadata") or {}).get("intro_text", "")
+            if not isinstance(intro_raw, str):
+                intro_raw = ""
+            intro = clean_intro_text(intro_raw) if is_meaningful_intro(intro_raw) else ""
+            raw_text = intro or clean_intro_text(d.get("abstract", "") or "")
             text_len = len(raw_text) if raw_text else 0
 
             # 优先级：summary(3) > thesis_with_intro(2.5) > presentation(2) > thesis_no_intro(1)
@@ -858,6 +951,7 @@ class RelationEngine:
 
         # 1b) 按文档遍历，用研究者级最佳文本替换
         texts = []
+        representatives = []
         valid_indices = []
         for i, d in enumerate(docs):
             researcher = d.get("researcher")
@@ -868,6 +962,7 @@ class RelationEngine:
             best = researcher_best_text.get(key)
             if best is None:
                 continue
+            representatives.append({"id": best["file_id"], "doc_type": best["doc_type"]})
             texts.append(best["text"])
             valid_indices.append(i)
 
@@ -887,74 +982,64 @@ class RelationEngine:
                     c[gram] += 1
             return c
 
-        # 文档总数
-        N = len(valid_indices)
+        # 同一序论可由多篇文件共用。只分词一次，但文档频率仍按原文件数加权。
+        text_counts = Counter(texts)
+        grams = {text: _char_ngrams(text, n_min, n_max) for text in text_counts}
+        doc_freq = Counter()
+        for text, copies in text_counts.items():
+            for gram in grams[text]:
+                doc_freq[gram] += copies
+        idf_squared = {g: (math.log(len(texts) / (1 + df)) + 1) ** 2
+                       for g, df in doc_freq.items()}
+        norms = {text: math.sqrt(sum(v ** 2 * idf_squared[g] for g, v in counts.items()))
+                 for text, counts in grams.items()}
 
-        # 所有文档的 n-gram 计数列表
-        doc_ngrams = []
-        # 收集所有出现的 gram（用于 IDF）
-        all_grams = set()
-        for idx in valid_indices:
-            gram_counter = _char_ngrams(texts[len(doc_ngrams)], n_min, n_max)
-            doc_ngrams.append(gram_counter)
-            all_grams.update(gram_counter.keys())
+        # 缓存仅覆盖本轮调用。保留左右顺序，使同长度展示片段的排序与原算法一致。
+        @lru_cache(maxsize=8192)
+        def compare_texts(left, right):
+            a, b = grams[left], grams[right]
+            common = set(a.keys()) & set(b.keys())
+            score = 0.0
+            if common and norms[left] and norms[right]:
+                dot = sum(a[g] * b[g] * idf_squared[g] for g in common)
+                score = dot / (norms[left] * norms[right])
+            top_grams = sorted(common, key=len, reverse=True)[:5] if score >= threshold else []
+            return score, top_grams
 
-        # 计算 IDF: idf(t) = log(N / df(t)) + 1
-        gram_idf = {}
-        for gram in all_grams:
-            df = sum(1 for gc in doc_ngrams if gc.get(gram, 0) > 0)
-            gram_idf[gram] = math.log(N / (1 + df)) + 1  # +1 平滑
+        # 每个研究者/年度只比较一次。IDF 仍按文件数加权，例外按原文件对保存。
+        groups = {}
+        for i, pos in enumerate(valid_indices):
+            groups.setdefault(representatives[i]["id"], []).append(i)
+        db = self._conn
+        db.executemany("INSERT INTO intro_members VALUES(?,?)",
+                       ((docs[pos]["id"], representatives[i]["id"]) for i, pos in enumerate(valid_indices)))
+        excluded = self._get_existing_definitive_pairs()
+        excluded.update((r[0], r[1]) for r in db.execute(
+            "SELECT source_file_id,target_file_id FROM auto_relations WHERE relation_type='intro_similarity'"))
+        db.executemany("INSERT INTO intro_exceptions VALUES(?,?)", excluded)
 
-        # 3) 计算每对文档的余弦相似度
-        def _cosine_sim(gc1: Counter, gc2: Counter, idf_map: dict) -> float:
-            """计算两个 TF-IDF 向量的余弦相似度"""
-            common = set(gc1.keys()) & set(gc2.keys())
-            if not common:
-                return 0.0
-            dot = sum(gc1[g] * gc2[g] * idf_map[g] ** 2 for g in common)
-            norm1 = math.sqrt(sum(v ** 2 * idf_map[g] ** 2 for g, v in gc1.items()))
-            norm2 = math.sqrt(sum(v ** 2 * idf_map[g] ** 2 for g, v in gc2.items()))
-            if norm1 == 0 or norm2 == 0:
-                return 0.0
-            return dot / (norm1 * norm2)
-
-        counted = 0
-        existing_definitive = self._get_existing_definitive_pairs()
-        existing_all = self._get_existing_all_pairs()
-
-        for i in range(len(valid_indices)):
-            for j in range(i + 1, len(valid_indices)):
-                d1 = docs[valid_indices[i]]
-                d2 = docs[valid_indices[j]]
-                pair = (d1["id"], d2["id"])
-                # 已有更强关联的不重复计算
-                if pair in existing_definitive:
+        ordered = list(groups.values())
+        for k, left in enumerate(ordered):
+            i = left[0]
+            for right in ordered[k+1:]:
+                j = right[0]
+                if docs[valid_indices[i]]["researcher"] == docs[valid_indices[j]]["researcher"]:
                     continue
+                score, common_grams = compare_texts(texts[i], texts[j])
+                # 两组编号交错时，旧算法交换左右文本可能改变等长片段顺序。
+                reverse, other = (compare_texts(texts[j], texts[i]) if left[-1] > j else (score, common_grams))
+                if max(score, reverse) < threshold:
+                    continue
+                detail = dict(cosine_sim=round(score, 4), representatives=[representatives[i], representatives[j]],
+                              threshold=threshold, top_grams=common_grams,
+                              text1_preview=texts[i][:80], text2_preview=texts[j][:80])
+                patch = {key: value for key, value in (("cosine_sim", round(reverse, 4)), ("top_grams", other))
+                         if value != detail[key]}
+                db.execute("INSERT INTO intro_matches VALUES(?,?,?,?,?,?)", (
+                    representatives[i]["id"], representatives[j]["id"], json.dumps(detail, ensure_ascii=False),
+                    json.dumps(patch, ensure_ascii=False), score >= threshold, reverse >= threshold))
 
-                sim = _cosine_sim(doc_ngrams[i], doc_ngrams[j], gram_idf)
-
-                if sim >= threshold:
-                    # 提取共有 n-gram 片段用于 detail
-                    common_grams = set(doc_ngrams[i].keys()) & set(doc_ngrams[j].keys())
-                    # 取最长的前 5 个共有字符片段作为展示
-                    top_grams = sorted(common_grams, key=len, reverse=True)[:5]
-
-                    self._insert_relation(
-                        d1["id"], d2["id"],
-                        relation_type="intro_similarity",
-                        confidence="候选",
-                        detail={
-                            "cosine_sim": round(sim, 4),
-                            "threshold": threshold,
-                            "top_grams": top_grams,
-                            "text1_preview": texts[i][:80],
-                            "text2_preview": texts[j][:80],
-                        },
-                    )
-                    counted += 1
-                    # 标记已关联，避免 keywords/标题再算一次
-                    existing_all.add(pair)
-
+        counted = db.execute("SELECT count(*) FROM intro_pairs").fetchone()[0]
         self._stats["intro_similarity"] = counted
         self._print(f"  📖 序论相似: {counted} 条")
 
@@ -1007,9 +1092,7 @@ class RelationEngine:
     @staticmethod
     def _clean_title(title: str) -> str:
         """清理标题：去标点、统一空格、小写"""
-        title = re.sub(r"[、。，．,．!！?？;；:：\"\"''「」『』【】（）()\[\]【】《》〈〉]", " ", title)
-        title = re.sub(r"\s+", " ", title).strip().lower()
-        return title
+        return citations.clean_title(title)
 
     @staticmethod
     def _shorten_title(title: str) -> str:
@@ -1048,6 +1131,8 @@ class RelationEngine:
     # ============================================================
 
     def _print(self, msg: str, err: bool = False):
+        if self._quiet:
+            return
         fp = __import__("sys").stderr if err else __import__("sys").stdout
         print(msg, file=fp, flush=True)
 

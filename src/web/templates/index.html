@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja" data-lang="ja">
+<html lang="{{ default_lang }}" data-lang="{{ default_lang }}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -15,6 +15,8 @@
       <span class="tagline" data-i18n="app.tagline">研究資料横断検索</span>
     </div>
     <div class="header-right">
+      <button id="study-toggle" class="action-btn" type="button" aria-controls="studies" aria-expanded="false" data-i18n="study.bag"></button>
+      <button id="quality-toggle" class="action-btn" type="button" aria-controls="quality-panel" aria-expanded="false" data-i18n="quality.titlebar">資料チェック</button>
       <div class="lang-switcher">
         <button class="lang-btn active" data-lang="ja">JA</button>
         <button class="lang-btn" data-lang="zh">CN</button>
@@ -25,19 +27,82 @@
 
   <!-- ===== メインコンテンツ ===== -->
   <main id="main">
-    <!-- 検索 -->
-    <section id="search-section">
-      <div class="search-row">
-        <input type="text" id="search-input" placeholder="" data-i18n-placeholder="search.placeholder">
-        <button id="search-btn" data-i18n="search.button">検索</button>
+    <div id="upgrade-notice" role="status" hidden data-i18n="overlay.upgrade"></div>
+    <section id="quality-panel" hidden aria-labelledby="quality-heading">
+      <div class="quality-heading">
+        <div>
+          <h2 id="quality-heading" data-i18n="quality.heading">資料チェック</h2>
+          <div id="quality-total"></div>
+        </div>
+        <button id="quality-refresh" class="action-btn" type="button" data-i18n="quality.refresh">更新</button>
       </div>
-      <div class="filter-row">
-        <select id="filter-year"><option value="" data-i18n="filter.all_years">すべての年度</option></select>
-        <select id="filter-subtopic"><option value="" data-i18n="filter.all_subtopics">すべてのサブテーマ</option></select>
-        <select id="filter-type"><option value="" data-i18n="filter.all_types">すべての形式</option></select>
+      <section id="stats-section" class="stats-section"></section>
+      <div id="maintenance" class="study-tools">
+        <button id="check-index" class="action-btn" type="button" data-i18n="search.check"></button>
+        <output id="index-status" aria-live="polite"></output>
+      </div>
+      <details id="overlay-recovery" hidden>
+        <summary data-i18n="overlay.recovery"></summary>
+        <div id="recovery-list"></div>
+      </details>
+      <div id="revision-inbox"></div>
+      <div id="quality-tabs"></div>
+      <p id="quality-hint"></p>
+      <div class="quality-controls">
+        <input id="quality-query" type="search" data-i18n-placeholder="quality.search" aria-labelledby="quality-heading">
+        <select id="quality-reason" hidden data-i18n-title="quality.any"></select>
+        <button id="quality-reset" class="action-btn" type="button" data-i18n="filter.clear">解除</button>
+        <output id="quality-count" aria-live="polite"></output>
+      </div>
+      <div id="quality-list"></div>
+      <div id="quality-pages" hidden>
+        <button type="button" class="action-btn" data-step="-1" data-i18n="quality.prev">前へ</button>
+        <span></span>
+        <button type="button" class="action-btn" data-step="1" data-i18n="quality.next">次へ</button>
       </div>
     </section>
 
+    <!-- 検索 -->
+    <section id="search-section">
+      <div class="search-row">
+        <select id="search-mode" aria-label="Search mode">
+          <option value="literal" data-i18n="search.literal"></option>
+          <option value="related" data-i18n="search.related"></option>
+        </select>
+        <input type="text" maxlength="512" id="search-input" aria-describedby="search-scope" placeholder="" data-i18n-placeholder="search.placeholder">
+        <button id="search-btn" data-i18n="search.button">検索</button>
+      </div>
+      <p id="search-scope" class="lineage-note"><span data-i18n="search.scope">索引に登録されたタイトル、キーワード、抄録、著者名、研究者名、ファイル名を検索します。本文とスキャン画像内の文字は対象外です。</span> <span id="search-formats"></span></p>
+      <div class="search-tools">
+        <button id="filter-toggle" type="button" class="action-btn" aria-expanded="false" aria-controls="filters" data-i18n="search.filter_title"></button>
+        <output id="filter-summary"></output>
+        <select id="result-view" aria-label="Result view">
+          <option value="file" data-i18n="study.files"></option>
+          <option value="study" data-i18n="study.group"></option>
+        </select>
+      </div>
+      <div id="filters" hidden>
+        <p id="mode-info" class="lineage-note" data-i18n="search.literal_help"></p>
+        <div class="filter-row">
+          <label><span data-i18n="filter.year">文書年</span>
+            <select id="filter-year"><option value="" data-i18n="filter.all_years">すべての文書年</option></select>
+          </label>
+          <label><span data-i18n="filter.academic_year">学年度</span>
+            <select id="filter-academic-year"><option value="" data-i18n="filter.all_academic_years">すべての学年度</option></select>
+          </label>
+          <select id="filter-subtopic"><option value="" data-i18n="filter.all_subtopics">すべてのサブテーマ</option></select>
+          <select id="filter-type"><option value="" data-i18n="filter.all_types">すべての形式</option></select>
+          <select id="filter-researcher"><option value="" data-i18n="search.researchers"></option></select>
+          <select id="filter-doc-type"><option value="" data-i18n="search.roles"></option></select>
+        </div>
+        <button type="button" id="filter-clear" class="action-btn" data-i18n="filter.clear">絞り込みを解除</button>
+      </div>
+    </section>
+
+    <details id="studies">
+      <summary data-i18n="study.heading"></summary>
+      <div id="study-body"></div>
+    </details>
     <!-- 結果 -->
     <section id="results-section">
       <div id="results-info" class="results-info"></div>
@@ -54,13 +119,27 @@
       <div id="detail-body" class="detail-body"></div>
     </aside>
 
+    <!-- 研究者経緯パネル -->
+    <aside id="researcher-panel" class="detail-panel hidden">
+      <div class="detail-header">
+        <h2 id="researcher-title"></h2>
+        <button id="researcher-close" class="close-btn">&times;</button>
+      </div>
+      <div id="researcher-body" class="detail-body"></div>
+    </aside>
+
     <!-- M11: 研究系譜図 -->
-    <section id="lineage-section">
+    <details id="lineage-section">
+      <summary data-i18n="lineage.title"></summary>
+      <div class="study-tools">
+        <label data-i18n="study.local" for="lineage-focus"></label>
+        <select id="lineage-focus"><option value="" data-i18n="study.all"></option></select>
+      </div>
       <h2 class="section-title">
-        <span data-i18n="lineage.title">研究系譜図</span>
+        <span data-i18n="lineage.title">文書の関連図</span>
         <span class="lineage-legend">
-          <span class="legend-solid"><span class="legend-line solid"></span> <span data-i18n="lineage.legend_solid">決定(引用/継承)</span></span>
-          <span class="legend-dashed"><span class="legend-line dashed"></span> <span data-i18n="lineage.legend_dashed">候補(序論)</span></span>
+          <span class="legend-solid"><span class="legend-line solid"></span> <span data-i18n="lineage.legend_solid">一致度の高い関連・手動追加</span></span>
+          <span class="legend-dashed"><span class="legend-line dashed"></span> <span data-i18n="lineage.legend_dashed">関連候補</span></span>
           <span class="toggle-group" id="lineage-toggles">
             <label class="layer-toggle" data-type="citation">
               <input type="checkbox" checked> <span data-i18n="lineage.toggle_citation">引用</span>
@@ -69,7 +148,7 @@
               <input type="checkbox" checked> <span data-i18n="lineage.toggle_bibliographic_coupling">書目結合</span>
             </label>
             <label class="layer-toggle" data-type="title_succession">
-              <input type="checkbox" checked> <span data-i18n="lineage.toggle_title_succession">研究継承</span>
+              <input type="checkbox" checked> <span data-i18n="lineage.toggle_title_succession">タイトルの続報表記</span>
             </label>
             <label class="layer-toggle" data-type="manual">
               <input type="checkbox" checked> <span data-i18n="lineage.toggle_manual">手動</span>
@@ -93,10 +172,10 @@
       <div id="lineage-chart" class="lineage-chart">
         <div class="loading" data-i18n="app.loading">読み込み中...</div>
       </div>
-      <div id="lineage-note" class="lineage-note" data-i18n="lineage.note">※ この系譜図はM10の自動推算に基づきます。</div>
+      <div id="lineage-note" class="lineage-note" data-i18n="lineage.note">線にカーソルを合わせると関連の根拠を確認できます。参考文献の照合、文書の類似、手動追加は区別して表示します。指導関係の確認には別の資料が必要です。</div>
       <!-- ツールチップ -->
       <div id="lineage-tooltip" class="lineage-tooltip hidden"></div>
-    </section>
+    </details>
   </main>
 
   <!-- ===== ステータスバー ===== -->
@@ -107,6 +186,9 @@
 
 <div id="toast" class="toast hidden"></div>
 
+<script src="/static/js/citations.js"></script>
+<script src="/static/js/quality.js"></script>
+<script src="/static/js/studies.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

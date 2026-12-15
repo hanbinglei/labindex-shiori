@@ -3,122 +3,42 @@
 [![English](https://img.shields.io/badge/README-English-green)](README.md)
 [![中文](https://img.shields.io/badge/README-中文-red)](README.zh.md)
 
-> 研究室ドキュメント索引・研究系譜可視化システム — Meilisearch 全文検索 + 研究者系譜図連携
+**M22 · 0.22.0** ／ Windows ／ Python 3.11 以上 ／ 日本語・中国語・英語
 
-**LabIndex Shiori** は、セルフホスト・ローカルファーストの研究室ドキュメント管理システムです。共有 NAS 上の論文、学位論文、実験データをインデックス化し、Meilisearch による全文検索を提供します。さらに、**研究系譜**を自動的に発見し、研究テーマや技術がどのように先輩から後輩へ継承されていくかを可視化します。
+Shiori は研究室のパソコンや NAS に蓄積された資料を、年度をまたいで探すためのツールです。原本は読み取り専用で扱います。操作画面はこのパソコンの `http://127.0.0.1:5000` で開きます。
 
-## 機能
+- **検索**　SQLite に保存したタイトル、キーワード、抄録、著者名、研究者名、ファイル名が対象です。空白で区切った語がすべて同じ資料に含まれるものを表示します。本文全体やスキャン画像内の文字は検索対象外です。
+- **関連資料**　Meilisearch を利用すると、関連する別の候補を探せます。サービスの停止中もローカル検索は使えます。
+- **研究者ごとの資料と系譜図**　年度をまたぐ関連候補とその根拠を確認できます。年代の前後や文章の類似だけでは研究の継承を判断できません。
+- **資料の整理と確認**　複数の資料をまとめ、出典やメモを残して比較できます。資料チェックでは年の欠落、重複候補、解析状況などを確認できます。同じパスのファイルが差し替わった場合は以前の判断を再確認してください。
 
-- **全文検索** — 全索引ドキュメントを対象とした高速・曖昧検索（Meilisearch バックエンド）
-- **研究系譜図** — 卒業年度の異なる研究者間の引用関係、テーマ継承、キーワード重複を自動検出
-- **多言語対応** — 日本語、中国語、英語の 3 言語インターフェース
-- **ルールベース** — AI/ML 非依存。メタデータ抽出はパス解析、TF-IDF 類似度、正規表現パターンマッチングのみ
-- **インクリメンタルスキャン** — 新規・変更ファイルのみを検出し、高速な日次更新を実現
-- **NAS 対応** — UNC ネットワークパス対応、共有ラボストレージ向け設計
+## Windows での初回設定
 
-## クイックスタート
+新規に取得したプロジェクトの直下で PowerShell を開きます。既存環境を更新するときは設定ファイルを上書きしないでください。
 
-### 前提条件
-
-- Windows 10+
-- Python 3.11+
-- uv（推奨）または pip
-
-### セットアップ
-
-```bash
-# 1. リポジトリをクローン
-git clone https://github.com/hanbinglei/labindex-shiori.git
-cd labindex-shiori
-
-# 2. 仮想環境を作成し依存関係をインストール
-uv venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-uv pip install -r requirements.txt
-
-# 3. テンプレートから設定ファイルを作成
-cp config.example.yaml config.yaml
-# config.yaml を編集：
-#   - SCAN_ROOTS に NAS のパスを設定
-#   - Meilisearch master key を生成：python -c "import secrets; print(secrets.token_hex(20))"
-#   - meilisearch.api_key に設定
-
-# 4. Meilisearch をダウンロード
-#    https://github.com/meilisearch/meilisearch/releases から meilisearch.exe を取得
-#    プロジェクトルートに配置
-
-# 5. データベースを初期化
-python -m src.main init
-
-# 6. ドキュメントをスキャン
-python -m src.main scan --root "\\YOUR_NAS\Papers" --full
-
-# 7. メタデータを解析
-python -m src.main parse --force
-
-# 8. 研究関連を計算
-python -m src.main relation
-
-# 9. Meilisearch にインデックス
-python -m src.main index --full
-
-# 10. Web UI を起動
-python -m src.main serve
-# ブラウザで http://127.0.0.1:5000 を開く
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item config.example.yaml config.yaml
 ```
 
-> **ヒント：** Windows では `启动.bat` ですべてのサービスを一括起動、`扫描.bat` で対話型スキャンが可能です。
+1. `config.yaml` の `SCAN_ROOTS` に読み取り可能なフォルダーを指定します。初期設定では直下にある `202403_lab` のような年度別フォルダーを選別します。一般のフォルダーを対象とする場合は `scanner.top_level_year_pattern` に `''` を指定し、除外設定も確認してください。対象形式は PDF、DOCX、PPTX です。
+2. ローカル検索だけを使う場合は `meilisearch.enabled` を `false` にします。軽量版では初めから無効です。標準設定は `true` です。ソースから利用する場合、関連資料の検索には Windows 用の互換性のある `meilisearch.exe` をプロジェクト直下に用意します。鍵は環境変数 `MEILI_MASTER_KEY` または非公開のローカル設定で管理します。
+3. `Start.bat` で起動し、`Scan.bat` で設定範囲内のフォルダーを選びます。完了後にブラウザーを再読み込みします。終了時は起動ウィンドウで `0` を入力します。`Parse.bat` は登録済みのファイルを再解析するための入口です。
 
-## プロジェクト構成
+スキャンと再解析では関連の再計算、全体の自動分類、有効な検索サービスへの同期を行います。索引だけを修復するには `.\.venv\Scripts\python.exe -m src.launcher index` を実行します。分類変更は `-m src.main classify` で事前確認し、反映する場合のみ `--apply` を付けます。
 
-```
-LabIndex Shiori/
-├── src/
-│   ├── main.py              # CLI エントリーポイント
-│   ├── config.py            # 設定ローダー
-│   ├── scanner/             # ファイルスキャン（NAS 走査、ハッシュ計算）
-│   ├── parser/              # メタデータ抽出（パス、PDF、DOCX、PPTX）
-│   ├── relation/            # 研究関連発見（M10 エンジン）
-│   ├── indexer/             # Meilisearch 索引 + 自動分類
-│   ├── overlay/             # 手動修正レイヤー
-│   ├── web/                 # Flask Web アプリケーション
-│   │   ├── app.py           # API エンドポイント
-│   │   ├── templates/       # Jinja2 テンプレート
-│   │   └── static/          # CSS、JS
-│   ├── database/            # SQLite スキーマ・操作
-│   └── i18n/                # 国際化
-├── locales/
-│   ├── ja.json              # 日本語ロケール
-│   ├── zh.json              # 中国語ロケール
-│   └── en.json              # 英語ロケール
-├── data/                    # 実行時データ（gitignore）
-├── config.example.yaml      # 設定テンプレート
-├── 启动.bat                 # Windows ランチャー
-├── 扫描.bat                 # Windows スキャンパイプライン
-├── Clear.bat                # データベースリセット
-└── Parse.bat                # 再解析・再インデックスツール
+## 既存環境の更新
+
+サービスを停止し、設定、SQLite データベース、手動で登録した系譜の `data/manual_lineage_edges.json` をバックアップします。プログラムと依存パッケージを更新したら、スキャンや修正の前に関連ルールの変更を確認します。
+
+```powershell
+.\.venv\Scripts\python.exe -m src.main relation --preview
 ```
 
-## アーキテクチャ
+差分と照合できなかった手動の選択を確認し、反映してよい場合に限り、表示されたトークン付きのコマンドを実行します。適用前にデータベースのバックアップが作成されます。関連検索を利用する場合は `.\.venv\Scripts\python.exe -m src.launcher index --full` で索引を再構築します。
 
-| レイヤー | 技術 | 目的 |
-|-----------|-----------|---------|
-| ファイルスキャナー | Python + os.walk | NAS フォルダを走査、ファイルハッシュを計算 |
-| パーサー | python-docx, python-pptx, PyMuPDF | メタデータ抽出（研究者、タイトル、年度、参考文献） |
-| 関連エンジン | TF-IDF、正規表現 | 引用リンク、テーマ継承、キーワード重複を発見 |
-| 検索インデックス | Meilisearch | 曖昧検対応の全文検索 |
-| Web UI | Flask + Vanilla JS | ブラウザ検索 + 系譜図可視化 |
-
-## 設定
-
-`config.example.yaml` を `config.yaml` にコピーして編集：
-
-| 設定項目 | 説明 |
-|---------|-------------|
-| `SCAN_ROOTS` | スキャンする UNC パス（例：`\\NAS\Research`） |
-| `meilisearch.api_key` | 40桁の16進数 Meilisearch master key |
-| `i18n.default_language` | 表示言語：`ja`、`zh`、または `en` |
-| `scanner.supported_extensions` | 索引対象のファイル形式（`.pdf`、`.docx`、`.pptx`） |
+設定、データベース、書き出したメモは公開しないでください。テストと配布用ファイルの作成方法は [英語版](README.md) を参照してください。
 
 ## ライセンス
 

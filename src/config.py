@@ -41,6 +41,9 @@ def _find_project_root() -> Path:
 class MeilisearchConfig:
     """Meilisearch 连接配置"""
     def __init__(self, data: dict):
+        self.enabled = data.get("enabled", True)
+        if not isinstance(self.enabled, bool):
+            raise ValueError("meilisearch.enabled 必须是 true 或 false")
         self.host: str = data.get("host", "http://127.0.0.1")
         self.port: int = data.get("port", 7700)
         # 优先从环境变量读取 master key（安全），其次 config.yaml
@@ -98,7 +101,7 @@ class ScannerConfig:
         self.supported_extensions: List[str] = [
             ext.lower() for ext in data.get("supported_extensions", [])
         ]
-        # 两层目录过滤（Previous_Research 专用）
+        # 两层目录过滤
         self.top_level_year_pattern: Optional[str] = data.get("top_level_year_pattern")
         self.skip_data_dir_patterns: List[str] = data.get("skip_data_dir_patterns", [])
 
@@ -124,7 +127,9 @@ class PathParsingConfig:
 
         # M9: 研究者姓名提取
         r = d.get("researcher", {})
-        self.researcher_position_relative_to: str = r.get("position_relative_to", "doc_type")
+        if r.get("position_relative_to", "doc_type") != "doc_type":
+            import warnings
+            warnings.warn("position_relative_to 已停用，研究者位置固定相对 doc_type。")
         self.researcher_offset: int = int(r.get("offset", 1))
         norm = r.get("normalize", {})
         self.researcher_trim: bool = norm.get("trim", True)
@@ -136,7 +141,7 @@ class RelationConfig:
     def __init__(self, data: dict):
         d = data or {}
         self.keyword_overlap_threshold: float = float(d.get("keyword_overlap_threshold", 0.5))
-        self.title_similarity_enabled: bool = d.get("title_similarity_enabled", True)
+        self.title_similarity_enabled: bool = d.get("title_similarity_enabled", False)
         self.title_similarity_threshold: float = float(d.get("title_similarity_threshold", 0.5))
         self.succession_patterns: list = d.get("succession_patterns", [])
         self.predecessor_patterns: list = d.get("predecessor_patterns", [])
@@ -145,7 +150,7 @@ class RelationConfig:
         # M10 新增: 序论 TF-IDF 相似度
         intro = d.get("intro_similarity", {})
         self.intro_similarity_enabled: bool = intro.get("enabled", True)
-        self.intro_similarity_threshold: float = float(intro.get("threshold", 0.3))
+        self.intro_similarity_threshold: float = float(intro.get("threshold", 0.5))
         self.intro_max_chars: int = int(intro.get("max_chars", 1000))
         self.intro_min_chars: int = int(intro.get("min_chars", 50))
         self.intro_n_gram_range: tuple = tuple(intro.get("n_gram_range", [1, 3]))
@@ -278,3 +283,11 @@ def reload_config(config_path: Optional[str] = None) -> AppConfig:
     global _config
     _config = AppConfig.load(config_path)
     return _config
+
+
+def instance_key(cfg):
+    """启动器只复用相同工程、数据库和索引配置的网页实例。"""
+    import hashlib
+    parts = [os.path.normcase(os.path.realpath(p)) for p in (cfg.project_root, cfg.database.path)]
+    parts.extend([cfg.meilisearch.url, cfg.meilisearch.index_name, str(cfg.meilisearch.enabled), cfg.i18n.default_language, "M22"])
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()

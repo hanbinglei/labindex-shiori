@@ -19,29 +19,17 @@ import re
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
-# 复用 PDF 解析器的关键词/年份/停用词工具
+# 复用 PDF 解析器的关键词/停用词工具
 from src.parser.pdf_parser import (
     _KEYWORD_PATTERNS,
     _STOPWORDS,
     _extract_keywords,
-    _extract_year_from_text,
     _parse_authors,
 )
+from src.parser.front_matter import extract_title, extract_year
+from src.parser.reference_extractor import extract_references
 
 logger = logging.getLogger(__name__)
-
-# PPT 标题应过滤的干扰模式（页眉、页码、日期等）
-_TITLE_SKIP_PATTERNS = [
-    r"^\d+$",                           # 纯数字
-    r"^\d{4}[/\-]\d{2}[/\-]\d{2}",      # 日期 2024/01/15
-    r"^第[\d]+章",                       # 第X章
-    r"^[A-Z\s]{8,}$",                   # 全大写短句（可能是机构名）
-    r"^目次$", r"^目錄$", r"^目录$",     # 目录页
-    r"^概要$", r"^Abstract$",            # 章节标题
-    r"^参考文献$", r"^References$",       # 章末标题
-    r"^ご清聴", r"^Thank you",           # 结尾页
-    r"^付録", r"^Appendix",              # 附录
-]
 
 # 日文/英文关键词标注模式（与 PDF 相同，增加 PPT-specific 格式）
 _PPT_KEYWORD_PATTERNS = _KEYWORD_PATTERNS + [
@@ -84,6 +72,7 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
 
     # --- 逐幻灯片抽取文本 ---
     all_text_parts = []     # 全部文本（供全文检索/关键词抽取）
+    title_shape = ""
     first_slide_text = ""   # 首页文本（供标题推测）
 
     for idx, slide in enumerate(prs.slides):
@@ -107,9 +96,7 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
                             if cell.text.strip():
                                 slide_texts.append(cell.text.strip())
         except Exception as e:
-            # 单个 slide 异常不中断整体
-            logger.warning("PPTX slide %d 处理异常 [%s]: %s", idx, file_path, e)
-            continue
+            raise RuntimeError(f"第 {idx + 1} 页读取失败: {e}") from e
 
         slide_full = "\n".join(slide_texts)
         all_text_parts.append(slide_full)
@@ -117,14 +104,22 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
         # 记录首页文本
         if idx == 0:
             first_slide_text = slide_full
+            placeholder = slide.shapes.title
+            if placeholder is not None:
+                title_shape = placeholder.text
 
     full_text = "\n".join(all_text_parts)
+
+    # 优先检查封面标题框，避免把更早插入的作者或单位文本框当成标题。
+    title, title_source = _extract_pptx_title(title_shape, ppt_title)
+    if title is None:
+        title, title_source = _extract_pptx_title(first_slide_text, "")
 
     # --- 检查是否有可提取的文本 ---
     if not full_text.strip():
         return {
-            "title": ppt_title.strip() or None,
-            "title_source": "annotated" if ppt_title.strip() else "inferred",
+            "title": title,
+            "title_source": title_source,
             "keywords": None,
             "keywords_source": None,
             "abstract": None,
@@ -135,9 +130,6 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
             "extra": {},
         }
 
-    # --- 1. 标题 ---
-    title, title_source = _extract_pptx_title(first_slide_text, ppt_title)
-
     # --- 2. 关键词 ---
     keywords, kw_source = _extract_pptx_keywords(full_text)
 
@@ -146,7 +138,7 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
     abstract = full_text[:5000] if full_text.strip() else None
 
     # --- 4. 年份 ---
-    year = _extract_year_from_text(full_text)
+    year, evidence = extract_year(first_slide_text)
 
     # --- 5. 作者 ---
     authors = _parse_authors(ppt_author) if ppt_author else None
@@ -159,9 +151,10 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
         "abstract": abstract,
         "year": year,
         "authors": authors,
-        "references": None,  # PPT 通常无参考文献章节
+        # PPT 通常无参考文献章节；公聴会資料末尾偶有，统一尝试提取（无则 None）
+        "references": extract_references(full_text),
         "note": None,
-        "extra": {},
+        "extra": {"year_evidence": evidence},
     }
 
 
@@ -170,38 +163,7 @@ def parse_pptx(file_path: str, max_slides: int = 200) -> Dict:
 # ============================================================
 
 def _extract_pptx_title(first_slide_text: str, ppt_title: str) -> Tuple[Optional[str], str]:
-    """
-    从 PPT 内置属性或首页文本提取标题
-
-    策略:
-    1. PPT 内置属性 title（非空且合理）→ annotated
-    2. 首页第一段有意义的文本框内容 → inferred
-    3. 过滤干扰模式（日期、页码、目录等）
-
-    Returns:
-        (title_text, source_label)
-    """
-    # 方案1: PPT 内置标题
-    if ppt_title and len(ppt_title.strip()) > 5:
-        if not re.match(r"^(untitled|无题|PPT|Presentation|PowerPoint|default)", ppt_title, re.I):
-            return ppt_title.strip(), "annotated"
-
-    # 方案2: 从首页文本框提取
-    if not first_slide_text.strip():
-        return None, "inferred"
-
-    lines = first_slide_text.strip().split("\n")
-    lines = [l.strip() for l in lines if l.strip()]
-
-    for line in lines:
-        if len(line) < 5:
-            continue
-        # 跳过干扰模式
-        if any(re.search(p, line) for p in _TITLE_SKIP_PATTERNS):
-            continue
-        return line, "inferred"
-
-    return None, "inferred"
+    return extract_title(first_slide_text, ppt_title, minimum=5)
 
 
 # ============================================================

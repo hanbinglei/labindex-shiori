@@ -1,4 +1,7 @@
 @echo off
+setlocal
+set PYTHONUTF8=1
+set "PIPELINE_STATUS=0"
 title LabIndex Shiori -- Parse & Re-Index Tool
 cd /d "%~dp0"
 
@@ -38,61 +41,25 @@ REM --- Step 1: Parse ---
 echo [1/3] Parsing file metadata...
 .venv\Scripts\python.exe -m src.main parse %PARSE_FLAG%
 if errorlevel 1 (
-    echo   [!] Parse had errors.
-    pause
-    exit /b 1
+    echo   [!] Parse incomplete. Successful records will be indexed. Re-run Parse.bat to retry.
+    set "PIPELINE_STATUS=1"
+) else (
+    echo   [OK] Parse complete.
 )
-echo   [OK] Parse complete.
 echo(
 
-REM --- Step 2: Relation ---
-echo [2/3] Recalculating research relations (M10)...
-.venv\Scripts\python.exe -m src.main relation
+echo Updating relations, classification and enabled search services...
+.venv\Scripts\python.exe -m src.launcher update %INDEX_FLAG%
 if errorlevel 1 (
-    echo   [!] Relation calculation had errors.
+    echo   [!] Update incomplete. Check the messages above.
+    set "PIPELINE_STATUS=1"
 )
-echo   [OK] Relations updated.
-echo(
-
-REM --- Step 3: Index ---
-echo [3/3] Building search index...
-
-REM Auto-start Meilisearch if not already running
-if exist "meilisearch.exe" (
-    netstat -an 2>nul | findstr "127.0.0.1:%MEILI_PORT%" >nul 2>&1
-    if errorlevel 1 (
-        echo   [INFO] Starting Meilisearch automatically...
-        set MEILI_KEY=%MEILI_MASTER_KEY%
-        if not defined MEILI_KEY (
-            for /f "tokens=2 delims=: " %%a in ('findstr "api_key:" config.yaml') do set MEILI_KEY=%%a
-        )
-        start "Meili" /B .\meilisearch.exe --master-key "%MEILI_KEY%" --http-addr "127.0.0.1:%MEILI_PORT%" > nul 2>&1
-        set WAIT=0
-        :wait_meili_parse
-        timeout /t 1 /nobreak >nul
-        set /a WAIT+=1
-        curl -sf "http://127.0.0.1:%MEILI_PORT%/health" >nul 2>&1
-        if not errorlevel 1 goto meili_ok_parse
-        if %WAIT% lss 15 goto wait_meili_parse
-        echo   [!] Meilisearch startup timed out.
-        goto meili_done_parse
-        :meili_ok_parse
-        echo   [OK] Meilisearch ready.
-        :meili_done_parse
-    )
-)
-
-.venv\Scripts\python.exe -m src.main index %INDEX_FLAG%
-if errorlevel 1 (
-    echo   [!] Index had errors. Is Meilisearch running?
-    echo       Run Start.bat first, then re-run.
-)
-echo   [OK] Index complete.
 echo(
 
 echo =============================================
-echo    Done! Refresh browser to see changes.
+if "%PIPELINE_STATUS%"=="0" (echo    Done!) else (echo    Completed with warnings.)
+echo    Refresh browser to see indexed changes.
 echo =============================================
 echo(
 pause
-exit /b 0
+exit /b %PIPELINE_STATUS%

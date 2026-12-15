@@ -2,7 +2,7 @@
 LabIndex Shiori — 子主题自动归类
 
 基于 config.yaml 中的种子清单，对每篇文档做子主题归类：
-  1. 标题/关键词/正文命中某子主题的 keywords → 归入该子主题
+  1. 标题/关键词/摘要命中某子主题的 keywords → 归入该子主题
   2. 一篇可命中多个子主题（允许多归类）
   3. 归不进任何子主题的标「未分類」
   4. 归类结果写回 auto_metadata.subtopic + subtopic_source
@@ -12,28 +12,37 @@ overlay 优先：人工改过的子主题（overlay_corrections.subtopic）保�
 
 from __future__ import annotations
 
+from contextlib import closing
+from pathlib import Path
 import json
 import logging
+import re
 import sqlite3
-import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List
 
-from src.config import AppConfig, TopicConfig, SubtopicConfig
+from src.config import AppConfig, SubtopicConfig
 
 logger = logging.getLogger(__name__)
 
 
-def classify_all(config: AppConfig) -> Dict:
+def classify_all(config: AppConfig, *, preview=False) -> Dict:
     """
     对所有 active 文档执行子主题自动归类
 
     Returns:
-        {"classified": int, "unclassified": int, "multi": int}
+        {"classified": int, "unclassified": int, "multi": int, "changed": int}
     """
-    conn = sqlite3.connect(config.database.path)
-    conn.row_factory = sqlite3.Row
+    mode = "ro" if preview else "rw"
+    uri = Path(config.database.path).resolve().as_uri() + "?mode=" + mode
+    with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN" if preview else "BEGIN IMMEDIATE")
+        return classify_documents(conn, config, preview=preview)
 
-    stats = {"classified": 0, "unclassified": 0, "multi": 0}
+
+def classify_documents(conn: sqlite3.Connection, config: AppConfig, file_id: int | None = None, *, preview=False) -> Dict:
+    """在调用方事务中更新指定文件或全库主题，使用与搜索相同的有效题名和关键词。"""
+    stats = {"classified": 0, "unclassified": 0, "multi": 0, "changed": 0}
 
     # 获取所有子主题种子
     subtopics = []
@@ -43,83 +52,78 @@ def classify_all(config: AppConfig) -> Dict:
 
     if not subtopics:
         logger.warning("没有任何子主题种子配置，跳过归类")
-        conn.close()
         return stats
 
     # 获取所有需要归类的文档（跳过已有 overlay 修正的）
-    rows = conn.execute("""
-        SELECT f.id, m.title, m.keywords, m.abstract, m.subtopic
+    query = """
+        SELECT f.id, COALESCE(ot.corrected_value, m.title) AS title,
+               COALESCE(ok.corrected_value, m.keywords) AS keywords, m.abstract,
+               m.subtopic, m.subtopic_source
         FROM auto_files f
         JOIN auto_metadata m ON f.id = m.file_id
-        WHERE f.status = 'active'
-          AND m.title IS NOT NULL
-    """).fetchall()
-
-    unclassified_label = config.unclassified.get(config.i18n.default_language, "未分類")
+        LEFT JOIN overlay_corrections ot ON ot.file_id=f.id AND ot.field_name='title'
+        LEFT JOIN overlay_corrections ok ON ok.file_id=f.id AND ok.field_name='keywords'
+        WHERE f.status='active' AND NOT EXISTS (
+            SELECT 1 FROM overlay_corrections os WHERE os.file_id=f.id AND os.field_name='subtopic'
+        )
+    """
+    if file_id is not None:
+        query += " AND f.id=?"
+    rows = conn.execute(query, (file_id,) if file_id is not None else ()).fetchall()
 
     for row in rows:
         file_id = row["id"]
 
-        # 跳过已被 overlay 修正过子主题的文档
-        existing = conn.execute(
-            "SELECT 1 FROM overlay_corrections WHERE file_id=? AND field_name='subtopic'",
-            (file_id,),
-        ).fetchone()
-        if existing:
+        title = row["title"] or ""
+        try:
+            keywords = json.loads(row["keywords"] or "[]")
+        except (ValueError, TypeError):
+            logger.warning("文件 %s 的关键词格式异常，使用题名与摘要归类", file_id)
+            keywords = []
+        if not isinstance(keywords, list):
+            keywords = []
+        keywords_text = " ".join(k for k in keywords if isinstance(k, str))
+        subject = f"{title} {keywords_text}".lower()
+        search_text = f"{subject} {row['abstract'] or ''}".lower()
+        matched = _classify_document(search_text, subtopics, subject=subject)
+
+        # 沿用旧库日文标识，展示语言在界面层转换。
+        topic = ",".join(matched) if matched else "未分類"
+        source = "classified" if matched else None
+        stats["classified" if matched else "unclassified"] += 1
+        stats["multi"] += int(len(matched) > 1)
+        if (row["subtopic"], row["subtopic_source"]) == (topic, source):
             continue
+        stats["changed"] += 1
+        if not preview:
+            conn.execute("UPDATE auto_metadata SET subtopic=?, subtopic_source=? WHERE file_id=?",
+                         (topic, source, file_id))
 
-        title = (row["title"] or "").lower()
-        keywords_text = " ".join(json.loads(row["keywords"] or "[]")).lower()
-        abstract = (row["abstract"] or "").lower()
-        search_text = f"{title} {keywords_text} {abstract}"
-
-        matched = _classify_document(search_text, subtopics)
-
-        if matched:
-            subtopic_str = ",".join(matched)
-            conn.execute(
-                "UPDATE auto_metadata SET subtopic=?, subtopic_source='classified' WHERE file_id=?",
-                (subtopic_str, file_id),
-            )
-            stats["classified"] += 1
-            if len(matched) > 1:
-                stats["multi"] += 1
-        else:
-            # 归不进 → 未分類
-            conn.execute(
-                "UPDATE auto_metadata SET subtopic=?, subtopic_source=NULL WHERE file_id=?",
-                (unclassified_label, file_id),
-            )
-            stats["unclassified"] += 1
-
-    conn.commit()
-    conn.close()
     return stats
 
 
-def _classify_document(search_text: str, subtopics: List[SubtopicConfig]) -> List[str]:
-    """
-    对單篇文档执行子主题匹配
+# 短词只在题名和关键词中匹配。泛指试验的方法词须与受力试验语境一同出现。
+_LOADING_TEST = re.compile(r"(?:載荷|加力|圧縮|引張|曲げ|せん断|剪断|繰返し|繰り返し|疲労|座屈)(?:載荷)?(?:実験|試験)")
 
-    匹配规则:
-      - 将文档的 title + keywords + abstract 转为小写
-      - 对每个子主题的 keywords 列表做精确子串匹配
-      - 命中任一 keyword 即归入该子主题
 
-    Args:
-        search_text: 小写化后的标题+关键词+摘要
-        subtopics: 所有子主题配置
-
-    Returns:
-        匹配到的子主题 name 列表（可能多个）
-    """
+def _classify_document(search_text: str, subtopics: List[SubtopicConfig], *, subject: str = "") -> List[str]:
+    """长词沿用原有匹配。两字日文词在题名或关键词有依据才新增归类。"""
     matched = []
-    for st in subtopics:
-        for kw in st.keywords:
-            # 跳过过短的英文关键词（防误命中：如 "GA" 命中 organization）
-            if len(kw) < 3:
-                continue
-            if kw.lower() in search_text:
-                matched.append(st.name)
-                break  # 一个子主题只归一次
+    for subtopic in subtopics:
+        for kw in subtopic.keywords:
+            if len(kw) >= 3:
+                hit = kw.lower() in search_text
+            elif len(kw) == 2 and not kw.isascii():
+                if kw in {"実験", "試験", "曲げ"}:
+                    hit = kw in subject and bool(_LOADING_TEST.search(subject))
+                elif kw == "充填":
+                    # “コンクリート充填鋼管”是构件名称，单凭该名称无法判断是否研究充填。
+                    hit = kw in subject.replace("充填鋼管", "")
+                else:
+                    hit = kw in subject
+            else:
+                hit = False
+            if hit:
+                matched.append(subtopic.name)
+                break
     return matched

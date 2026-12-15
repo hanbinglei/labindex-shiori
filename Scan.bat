@@ -1,4 +1,7 @@
 @echo off
+setlocal
+set PYTHONUTF8=1
+set "PIPELINE_STATUS=0"
 title LabIndex Shiori -- Scan Tool
 cd /d "%~dp0"
 
@@ -39,15 +42,8 @@ if not defined SCAN_ROOT (
     exit /b 0
 )
 
-REM Basic sanity: path must contain a backslash (drive or UNC)
-echo %SCAN_ROOT% | findstr "\\" >nul
-if errorlevel 1 (
-    echo [ERROR] Invalid path: %SCAN_ROOT%
-    pause
-    exit /b 1
-)
-echo   [OK] Selected: %SCAN_ROOT%
-echo   [INFO] Will scan this folder recursively (all subfolders included).
+echo   [OK] Selected: "%SCAN_ROOT%"
+echo   [INFO] Scan and parse will use this folder and its configured directory filters.
 echo(
 
 REM --- Step 2: Scan mode ---
@@ -94,54 +90,26 @@ echo(
 
 REM --- Parse ---
 echo [2/3] Parsing file metadata...
-.venv\Scripts\python.exe -m src.main parse %PARSE_FLAG%
+.venv\Scripts\python.exe -m src.main parse --root "%SCAN_ROOT%" %PARSE_FLAG%
 if errorlevel 1 (
-    echo   [!] Parse had errors. Some files may not be parsed.
-    echo       You can re-run parse separately later.
+    echo   [!] Parse incomplete. Successful records will be indexed. Re-run Parse.bat to retry.
+    set "PIPELINE_STATUS=1"
+) else (
+    echo   [OK] Parse complete.
 )
-echo   [OK] Parse complete.
 echo(
 
-REM --- Index ---
-echo [3/3] Building search index (classification + Meilisearch push)...
-
-REM Auto-start Meilisearch if not already running
-if exist "meilisearch.exe" (
-    netstat -an 2>nul | findstr "127.0.0.1:%MEILI_PORT%" >nul 2>&1
-    if errorlevel 1 (
-        echo   [INFO] Starting Meilisearch automatically...
-        set MEILI_KEY=%MEILI_MASTER_KEY%
-        if not defined MEILI_KEY (
-            for /f "tokens=2 delims=: " %%a in ('findstr "api_key:" config.yaml') do set MEILI_KEY=%%a
-        )
-        start "Meili" /B .\meilisearch.exe --master-key "%MEILI_KEY%" --http-addr "127.0.0.1:%MEILI_PORT%" > nul 2>&1
-        set WAIT=0
-        :wait_meili_scan
-        timeout /t 1 /nobreak >nul
-        set /a WAIT+=1
-        curl -sf "http://127.0.0.1:%MEILI_PORT%/health" >nul 2>&1
-        if not errorlevel 1 goto meili_ok_scan
-        if %WAIT% lss 15 goto wait_meili_scan
-        echo   [!] Meilisearch startup timed out.
-        goto meili_done_scan
-        :meili_ok_scan
-        echo   [OK] Meilisearch ready.
-        :meili_done_scan
-    )
-)
-
-.venv\Scripts\python.exe -m src.main index %INDEX_FLAG%
+echo Updating relations, classification and enabled search services...
+.venv\Scripts\python.exe -m src.launcher update %INDEX_FLAG%
 if errorlevel 1 (
-    echo   [!] Index had errors. Meilisearch may not be running.
-    echo       Run Start.bat first to start services, then re-run index:
-    echo       .venv\Scripts\python.exe -m src.main index
+    echo   [!] Update incomplete. Check the messages above.
+    set "PIPELINE_STATUS=1"
 )
-echo   [OK] Index complete.
 echo(
 
 REM --- Done ---
 echo =============================================
-echo    Scan complete!
+if "%PIPELINE_STATUS%"=="0" (echo    Scan complete!) else (echo    Completed with warnings.)
 echo(
 echo    Refresh browser to see latest data.
 echo(
@@ -151,4 +119,4 @@ if "%SCAN_FLAG%"=="--full" (
 echo =============================================
 echo(
 pause
-exit /b 0
+exit /b %PIPELINE_STATUS%

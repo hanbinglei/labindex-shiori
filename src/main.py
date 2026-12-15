@@ -19,64 +19,65 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
 
 def cmd_scan(args: argparse.Namespace) -> None:
     """扫描命令入口"""
-    from src.config import AppConfig
+    from src.config import get_config
     from src.scanner.engine import ScannerEngine
 
-    config = AppConfig.load()
+    config = get_config()
 
-    # --root 覆盖扫描根目录（不修改 config.yaml）
-    if args.root:
-        config.scan_roots = [args.root]
-
-    engine = ScannerEngine(config)
+    engine = ScannerEngine(config, selected_root=args.root)
 
     from src.database.schema import init_database
     init_database(config.database.path)
 
-    if args.full:
-        engine.scan_full()
-    else:
-        engine.scan_incremental()
+    stats = engine.scan_full() if args.full else engine.scan_incremental()
+    if stats.total_errors:
+        raise SystemExit(1)
 
 
 def cmd_parse(args: argparse.Namespace) -> None:
     """解析命令入口"""
-    from src.config import AppConfig
+    from src.config import get_config
     from src.parser.engine import ParserEngine
 
-    config = AppConfig.load()
+    config = get_config()
 
     from src.database.schema import init_database
     init_database(config.database.path)
 
-    engine = ParserEngine(config)
-    if args.force:
-        engine.parse_all()
-    else:
-        engine.parse_pending()
+    engine = ParserEngine(config, selected_root=args.root)
+    stats = engine.parse_all() if args.force else engine.parse_pending()
+    if stats["errors"] or stats["skipped"]:
+        raise SystemExit(1)
+
+
+def cmd_classify(args: argparse.Namespace) -> None:
+    """单独预览或应用分类规则，不访问搜索引擎。"""
+    from src.config import get_config
+    from src.indexer.classifier import classify_all
+
+    from pathlib import Path
+    cfg = get_config()
+    if not Path(cfg.database.path).is_file():
+        raise SystemExit("请先初始化并解析资料。")
+    stats = classify_all(cfg, preview=not args.apply)
+    label = "已更新" if args.apply else "预计更新"
+    print(f"{label} {stats['changed']} 份 | 有分类 {stats['classified']} | 未分类 {stats['unclassified']}")
 
 
 def cmd_index(args: argparse.Namespace) -> None:
-    """索引命令入口：子主题归类 → 推入 Meilisearch"""
-    from src.config import AppConfig
+    """仅发布已保存的有效文档。"""
+    from src.config import get_config
     from src.database.schema import init_database
-    from src.indexer.classifier import classify_all
     from src.indexer.engine import IndexerEngine
 
-    config = AppConfig.load()
+    config = get_config()
+    if not config.meilisearch.enabled:
+        raise SystemExit("相关检索已关闭，无需建索引。")
     init_database(config.database.path)
-
-    # Step 1: 子主题归类
-    print("🔖 子主题自动归类...")
-    cstats = classify_all(config)
-    print(f"  归类: {cstats['classified']} 篇 | 未分類: {cstats['unclassified']} 篇 | 多归类: {cstats['multi']} 篇")
-
-    # Step 2: 推入 Meilisearch
     engine = IndexerEngine(config)
     if args.full:
         engine.index_all()
@@ -91,6 +92,8 @@ def cmd_overlay(args: argparse.Namespace) -> None:
     from src.overlay.manager import OverlayManager
 
     config = get_config()
+    from src.database.schema import init_database
+    init_database(config.database.path)
     mgr = OverlayManager(config)
 
     if args.action == "correct":
@@ -113,22 +116,42 @@ def cmd_overlay(args: argparse.Namespace) -> None:
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
+    if result.get("status") == "error":
+        raise SystemExit(1)
+
     # 操作成功后提示重索引
-    if result.get("status") == "ok" and args.action in ("correct", "exclude", "include"):
+    if config.meilisearch.enabled and result.get("status") == "ok" and args.action in ("correct", "exclude", "include"):
         print("\n💡 提示: 运行 'python -m src.main index' 将变更推送到 Meilisearch 检索")
 
 
 def cmd_relation(args: argparse.Namespace) -> None:
     """M10: 关联推算命令入口"""
-    from src.config import AppConfig
+    from src.config import get_config
     from src.database.schema import init_database
     from src.relation.engine import RelationEngine
 
-    config = AppConfig.load()
+    config = get_config()
+    from src.relation import upgrade
+    if args.preview:
+        import json
+        report = upgrade.preview(config)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print("预演未改库。核对后使用相同配置运行 relation --apply-upgrade " + report["token"])
+        return
     init_database(config.database.path)
-
+    if args.apply_upgrade:
+        try:
+            report, backup = upgrade.apply(config, args.apply_upgrade)
+        except ValueError as error:
+            raise SystemExit(str(error))
+        print(report)
+        print(f"升级完成。升级前备份 {backup}")
+        return
     engine = RelationEngine(config)
-    stats = engine.calculate_all()
+    try:
+        stats = engine.calculate_all()
+    except upgrade.UpgradeRequired as error:
+        raise SystemExit(str(error))
 
     if args.show:
         relations = engine.get_all_relations()
@@ -136,9 +159,11 @@ def cmd_relation(args: argparse.Namespace) -> None:
         for r in relations:
             src_t = (r['source_title'] or '?')[:30]
             tgt_t = (r['target_title'] or '?')[:30]
+            # 文件对在库中按 ID 排序，只有证据明确时才输出引文方向。
+            separator = {"cites": "→", "cited_by": "←"}.get(r.get("direction"), "—")
             print(f"  [{r['relation_type']}|{r['confidence']}] "
-                  f"ID{r['source_file_id']} → ID{r['target_file_id']} "
-                  f"({src_t} → {tgt_t})")
+                  f"ID{r['source_file_id']} {separator} ID{r['target_file_id']} "
+                  f"({src_t} {separator} {tgt_t})")
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
@@ -147,8 +172,13 @@ def cmd_serve(args: argparse.Namespace) -> None:
     print("   http://127.0.0.1:5000")
     print("   Ctrl+C で停止\n")
 
-    from src.web.app import app
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    from src.config import get_config
+    from src.database.schema import init_database
+    from src.web import app as web
+    config = get_config()
+    init_database(config.database.path)
+    web._config = config
+    web.app.run(host="127.0.0.1", port=5000, debug=False)
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -197,13 +227,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     # parse
     parse_parser = subparsers.add_parser("parse", help="解析文件元数据（新增/变更/强制）")
+    parse_parser.add_argument("--root", help="只解析所选目录内的文件")
     parse_parser.add_argument("--force", action="store_true", dest="force",
                               help="强制重新解析所有文件")
 
+    classify = subparsers.add_parser("classify", help="预览全库自动分类变化")
+    classify.add_argument("--apply", action="store_true", help="写入分类变化，不更新索引")
+
     # index
-    index_parser = subparsers.add_parser("index", help="建立 Meilisearch 索引（子主题归类+推送）")
+    index_parser = subparsers.add_parser("index", help="仅更新 Meilisearch 索引")
     index_parser.add_argument("--full", action="store_true", dest="full",
-                              help="全量重建索引（删除旧索引后重建）")
+                              help="全量重建索引（成功后切换）")
 
     # overlay
     overlay_parser = subparsers.add_parser("overlay", help="人工纠错（overlay 操作）")
@@ -239,6 +273,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # relation (M10)
     rel_parser = subparsers.add_parser("relation", help="M10: 研究关联推算")
+    mode = rel_parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true", help="只在副本中计算关联差异")
+    mode.add_argument("--apply-upgrade", metavar="TOKEN", help="备份并应用已预演的关联更新")
     rel_parser.add_argument("--show", action="store_true", help="显示推算结果")
 
     # serve
@@ -249,26 +286,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     """主入口"""
-    from src.config import AppConfig
-
-    # 提前解析 --config
-    config_path = None
-    if "--config" in sys.argv:
-        idx = sys.argv.index("--config")
-        if idx + 1 < len(sys.argv):
-            config_path = sys.argv[idx + 1]
-
-    try:
-        AppConfig.load(config_path)
-    except FileNotFoundError as e:
-        print(e, file=sys.stderr)
-        sys.exit(1)
-    except ValueError as e:
-        print(f"配置错误: {e}", file=sys.stderr)
-        sys.exit(1)
+    from src.config import reload_config
 
     parser = build_parser()
     args = parser.parse_args()
+    try:
+        reload_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        parser.exit(1, f"配置错误：{exc}\n")
 
     if args.command == "init":
         cmd_init(args)
@@ -276,6 +301,8 @@ def main() -> None:
         cmd_scan(args)
     elif args.command == "parse":
         cmd_parse(args)
+    elif args.command == "classify":
+        cmd_classify(args)
     elif args.command == "index":
         cmd_index(args)
     elif args.command == "overlay":

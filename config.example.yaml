@@ -1,189 +1,127 @@
 # ============================================================
-# LabIndex Shiori — Configuration Template
+# LabIndex Shiori 配置模板
 # ============================================================
-# Copy this file to config.yaml and fill in your values.
-#   cp config.example.yaml config.yaml
+# 使用方法：复制本文件为 config.yaml，按注释修改后即可运行。
+# config.yaml 已被 .gitignore 忽略，不会进版本库（避免泄露 API key）。
 #
-# config.yaml is gitignored — it will not be committed.
-# ============================================================
+# 中文/日文可直接书写（UTF-8），无需转义。
+# ------------------------------------------------------------
 
-# Directory(s) to scan — supports UNC network paths.
+# 扫描根目录（只读）。可填多个，将来扩展到全研究室时在此增减即可。
 SCAN_ROOTS:
-  - \\YOUR_NAS_SERVER\Path\to\research\papers
+  - \\YOUR_NAS_IP\YOUR_SHARE
 
 database:
-  path: data/labindex.db
-
-i18n:
-  default_language: ja  # ja / zh / en
-  locales_dir: locales
+  path: data/labindex.db            # 相对项目根；SQLite 是唯一事实源
 
 meilisearch:
-  # Generate a random 40-character hex key:
-  #   openssl rand -hex 20
-  api_key: CHANGE_ME_TO_YOUR_MEILI_MASTER_KEY
+  enabled: true  # false 仅使用本地字面检索，无需启动 Meilisearch
   host: http://127.0.0.1
-  index_name: labindex_shiori
   port: 7700
+  index_name: labindex_shiori
+  # 推荐留空，改用环境变量 MEILI_MASTER_KEY（config.py 与 Start.bat 均优先读环境变量）。
+  # 若在此填写，请确保 config.yaml 不被提交到版本库。
+  api_key: ""
+
+i18n:
+  default_language: ja              # ja / zh / en
+  locales_dir: locales
 
 parser:
-  pdf_max_pages: 200
+  pdf_max_pages: 200                # 单 PDF 最多解析页数（防超大文件卡死）
   pptx_max_slides: 200
-  timeout_per_file: 30
-
-path_parsing:
-  academic_year:
-    graduation_month: 3
-    pattern: ^(\d{4})(\d{2})_
-  degree:
-    ignore_prefix: "^[①②③④⑤⑥⑦⑧⑨⑩]+"
-    mapping:
-      bachelor thesis: B
-      doctoral thesis: D
-      master thesis: M
-      修士論文: M
-      修論: M
-      卒業論文: B
-      卒論: B
-      博士論文: D
-      博論: D
-  doc_type:
-    ignore_prefix: "^[①②③④⑤⑥⑦⑧⑨⑩]+"
-    mapping:
-      gaiyou: summary
-      honron: thesis
-      presentation: presentation
-      公聴会: presentation
-      実験データ: experiment_data
-      本論: thesis
-      梗概: summary
-      解析データ: analysis_data
-  researcher:
-    normalize:
-      trim: true
-      unify_whitespace: true
-    offset: 1
-    position_relative_to: doc_type
-
-relation:
-  bibliographic_coupling:
-    certain_threshold: 2
-    enabled: true
-    min_shared_refs: 2
-    reference_normalization:
-      strip_prefixes:
-        - ^\[\d+\]\s*
-        - ^\d+\.\d+\)\s*
-        - ^\d+\)\s*
-        - ^\d+\.\s*
-      year_pattern: \b(19\d{2}|20\d{2})\b
-  citation_min_title_match_len: 10
-  citation_title_similarity_threshold: 0.6
-  title_similarity_enabled: false
-  intro_similarity:
-    enabled: true
-    max_chars: 1000
-    min_chars: 50
-    n_gram_range:
-      - 1
-      - 3
-    threshold: 0.3
-  keyword_overlap_threshold: 0.5
-  predecessor_patterns:
-    - '(その1|その一)'
-    - '(第1報|第一報|第１報)'
-    - '(第1報|第一報|第１報)'
-    - '続報'
-    - '(続報)'
-    - '続き'
-  succession_patterns:
-    - '(その[2-9])'
-    - '(第[2-9]報)'
-    - '(第\d{2}報)'
-    - '続報'
-    - '(続報)'
-    - '続き'
-  title_similarity_threshold: 0.5
+  timeout_per_file: 30              # 单文件解析超时（秒）
 
 scanner:
-  exclude_dirs:
-    - __pycache__
-    - .git
-    - .svn
-    - '@Recycle'
-    - '@Recently-Snapshot'
-  skip_data_dir_patterns:
-    - 解析データ
-    - 実験データ
-  stable_threshold_sec: 60
-  supported_extensions:
+  supported_extensions:             # 仅索引这三类（M7 起收敛，移除 Excel/CAD）
     - .pdf
     - .docx
     - .pptx
-  top_level_year_pattern: ^\d{6}_
+  exclude_dirs:                     # 任何层级遇到这些目录名直接跳过
+    - __pycache__
+    - .git
+    - .svn
+    - "@Recycle"
+    - "@Recently-Snapshot"
+  skip_data_dir_patterns:           # 去掉圈数字前缀后匹配，跳过数据目录
+    - 解析データ
+    - 実験データ
+  stable_threshold_sec: 60          # mtime 距今不足此值的文件视为「可能正在写入」，跳过
+  top_level_year_pattern: '^\d{6}_' # 顶层只扫「YYYYMM_」届文件夹；留空则全扫
 
+# 路径结构解析（纯规则从目录名推断年度/学位/文档类型/研究者）
+path_parsing:
+  academic_year:
+    pattern: '^(\d{4})(\d{2})_'     # 捕获 YYYYMM
+    graduation_month: 3             # 毕业月（3 月毕业 → 前一年度）
+  degree:
+    ignore_prefix: '^[①②③④⑤⑥⑦⑧⑨⑩]+'
+    mapping:
+      博士論文: D
+      修士論文: M
+      卒業論文: B
+  doc_type:
+    ignore_prefix: '^[①②③④⑤⑥⑦⑧⑨⑩]+'
+    mapping:
+      本論: thesis
+      梗概: summary
+      公聴会: presentation
+      実験データ: experiment_data
+      解析データ: analysis_data
+  researcher:
+    # 固定以资料类型目录为基准计算研究者位置
+    offset: 1
+    normalize:
+      trim: true
+      unify_whitespace: true
+
+# 研究关联推算（六层规则，详见 src/relation/engine.py）
+relation:
+  citation_min_title_match_len: 10
+  citation_title_similarity_threshold: 0.6
+  title_similarity_enabled: false   # 噪声大，默认关闭
+  title_similarity_threshold: 0.5
+  keyword_overlap_threshold: 0.5
+  intro_similarity:
+    enabled: true
+    threshold: 0.5             # M13: 0.3→0.5，配合文本清洗与"跳过同研究者"降噪
+    min_chars: 50
+    max_chars: 1000
+    n_gram_range: [1, 3]
+  bibliographic_coupling:
+    enabled: true
+    min_shared_refs: 2
+    certain_threshold: 2
+    reference_normalization:
+      year_pattern: '\b(19\d{2}|20\d{2})\b'
+      strip_prefixes:
+        - '^\[\d+\]\s*'
+        - '^\d+\.\d+\)\s*'
+        - '^\d+\)\s*'
+        - '^\d+\.\s*'
+  succession_patterns:              # 承接标识（その2 / 第2報 / 続報 等）
+    - "(その[2-9])"
+    - "(第[2-9]報)"
+    - "続報"
+  predecessor_patterns:             # 前序标识（その1 / 第1報 等）
+    - "(その1|その一)"
+    - "(第1報|第一報)"
+
+# 分类体系（大主题 → 子主题 → 关键词），可按研究室方向自由扩展
 topics:
   - name: CFT
-    display_name_en: CFT
     display_name_ja: CFT
     display_name_zh: CFT
+    display_name_en: CFT
     subtopics:
-      - name: grout_filling
-        display_name_en: Grout Filling
-        display_name_ja: グラウト充填
-        display_name_zh: 灌浆填充
-        keywords:
-          - グラウト
-          - grout
-          - 充填
-          - infill
-          - filling
-          - モルタル
-          - mortar
       - name: loading_test
-        display_name_en: Loading Test
         display_name_ja: 載荷実験
         display_name_zh: 加载实验
-        keywords:
-          - 載荷
-          - loading
-          - 実験
-          - experiment
-          - 試験
-          - test
-          - 繰り返し
-          - cyclic
-          - 曲げ
-          - bending
-          - せん断
-          - shear
-      - name: fem_analysis
-        display_name_en: FEM Analysis
-        display_name_ja: FEM解析
-        display_name_zh: FEM分析
-        keywords:
-          - FEM
-          - 有限要素
-          - finite element
-          - Marc
-          - 数値解析
-          - 解析モデル
-          - simulation
-      - name: joint_connection
-        display_name_en: Joint / Connection
-        display_name_ja: 接合部・継手
-        display_name_zh: 节点・接头
-        keywords:
-          - 接合
-          - joint
-          - 継手
-          - splice
-          - connection
-          - 高力ボルト
-          - bolt
-          - 摩擦接合
+        display_name_en: Loading Test
+        keywords: [載荷, loading, 実験, 試験, test, 繰り返し, cyclic]
+      # … 其余子主题见实际 config.yaml
 
 unclassified:
-  en: Unclassified
   ja: 未分類
-  zh: 未分類
+  zh: 未分类
+  en: Unclassified

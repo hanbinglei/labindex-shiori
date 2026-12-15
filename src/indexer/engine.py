@@ -14,18 +14,28 @@ from __future__ import annotations
 import json
 import logging
 import time
-from datetime import datetime
-from typing import Dict, List, Optional
+from contextlib import closing
+import sqlite3
+from uuid import uuid4
+from typing import TYPE_CHECKING, Dict, List, Optional
 
-import meilisearch
-from meilisearch.errors import MeilisearchCommunicationError
+if TYPE_CHECKING:
+    import meilisearch
 
 from src.config import AppConfig
+from src.database.schema import EFFECTIVE_DOCUMENTS, PENDING_INDEX_DDL, normalize_year
+from src.indexer import publication
 
 logger = logging.getLogger(__name__)
 
-# Meilisearch 索引 UID
-_INDEX_UID = "labindex_shiori"
+
+def _text_list(raw):
+    """容忍旧版混合列表；避免误把对象的键或字符串中的单字当成关键词。"""
+    try:
+        values = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return ""
+    return " ".join(v for v in values if isinstance(v, str)) if isinstance(values, list) else ""
 
 
 class IndexerEngine:
@@ -58,19 +68,14 @@ class IndexerEngine:
     def index_all(self) -> Dict:
         """
         全量重建索引：
-        1. 删除旧索引
-        2. 创建新索引并配置设置
-        3. 读取所有文档并推送
+        新索引构建完成后切换到新版本，再清理旧索引。
         """
         self._reset()
         self._print("🔨 全量索引重建开始")
         return self._run_index(recreate=True)
 
     def index_incremental(self) -> Dict:
-        """
-        增量索引：
-        只推送新增/变更的文档，移除已删除的
-        """
+        """按当前库和引擎清单的差异更新文档，保留未变化的记录。"""
         self._reset()
         self._print("🔨 增量索引开始")
         return self._run_index(recreate=False)
@@ -83,14 +88,18 @@ class IndexerEngine:
         self._stats = {"pushed": 0, "updated": 0, "deleted": 0, "skipped": 0, "errors": 0}
         self._start_time = time.time()
 
-    def _get_client(self) -> meilisearch.Client:
+    def _get_client(self, timeout=None) -> meilisearch.Client:
         """获取 Meilisearch 客户端（带连接检查）"""
+        if not self.config.meilisearch.enabled:
+            raise RuntimeError("相关检索已关闭。")
+        import meilisearch
+        from meilisearch.errors import MeilisearchCommunicationError
         if self._client is not None:
             return self._client
 
         ms_config = self.config.meilisearch
         try:
-            client = meilisearch.Client(ms_config.url, ms_config.api_key)
+            client = meilisearch.Client(ms_config.url, ms_config.api_key, timeout=timeout)
             # 验证连接
             client.health()
             self._client = client
@@ -101,105 +110,101 @@ class IndexerEngine:
                 f"请先运行 Start.bat 启动 Meilisearch 服务，然后重试。"
             ) from e
 
+    def sync_file(self, file_id: int) -> None:
+        """修正后按清单补齐差异，首次同步或引擎丢库时也能恢复全部有效资料。"""
+        uid = self.config.meilisearch.index_name
+        with closing(sqlite3.connect(self.config.database.path, timeout=2)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute("SELECT 1 FROM pending_index_sync WHERE file_id=?", (file_id,)).fetchone():
+                return
+            client = self._get_client(timeout=3)
+            from meilisearch.errors import MeilisearchApiError
+            index = client.index(uid)
+            try:
+                client.get_index(uid)
+            except MeilisearchApiError as exc:
+                if exc.code != "index_not_found":
+                    raise
+                self._wait(client, client.create_index(uid, {"primaryKey": "id"}), timeout_ms=10_000)
+            actual = publication.manifest(index, publication.library_id(conn))
+            if actual and None in actual.values() and not conn.execute(
+                    "SELECT 1 FROM library_state WHERE id=1 AND index_uid=?", (uid,)).fetchone():
+                raise RuntimeError("旧索引身份未确认，请在核对配置后运行全量索引。")
+            documents = self._build_documents(conn)
+            expected = publication.stamp(conn, documents)
+            if not actual or len(expected) > index.get_pagination_settings().max_total_hits:
+                self._configure_index(client, index, len(expected), timeout_ms=10_000)
+            self._sync_delta(client, index, documents, expected, actual, timeout_ms=10_000)
+            publication.publish(conn, uid, expected, index)
+            conn.execute("DELETE FROM pending_index_sync WHERE file_id=?", (file_id,))
+
     def _run_index(self, recreate: bool):
         """索引主循环"""
-        try:
-            client = self._get_client()
-
-            # 全量模式：删除重建
-            if recreate:
+        client = self._get_client()
+        from meilisearch.errors import MeilisearchApiError
+        live_uid = self.config.meilisearch.index_name
+        target_uid = live_uid + "_build_" + uuid4().hex if recreate else live_uid
+        temporary_created = False
+        # 串行化本库的索引写入，防止较早的快照在后一次同步之后发布。
+        with closing(sqlite3.connect(self.config.database.path, timeout=60)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                documents = self._build_documents(conn)
+                expected = publication.stamp(conn, documents)
                 try:
-                    client.delete_index(_INDEX_UID)
-                except Exception:
-                    pass  # 索引不存在没关系
-                client.create_index(_INDEX_UID, {"primaryKey": "id"})
+                    client.get_index(live_uid)
+                    actual = publication.manifest(client.index(live_uid), publication.library_id(conn))
+                except MeilisearchApiError as exc:
+                    if exc.code != "index_not_found":
+                        raise
+                    actual = {}
+                    self._wait(client, client.create_index(live_uid, {"primaryKey": "id"}))
 
-            # 配置索引设置
-            self._configure_index(client)
-
-            # 构建文档
-            documents = self._build_documents()
-
-            if not documents:
-                self._print("  没有可索引的文档")
-                return self._stats
-
-            # 推送文档
-            self._print(f"  推送 {len(documents)} 篇文档到 Meilisearch...")
-            result = client.index(_INDEX_UID).add_documents(documents)
-            task_uid = result.task_uid if hasattr(result, 'task_uid') else None
-            self._print(f"  任务 ID: {task_uid or 'N/A'}")
-
-            # 等待索引完成
-            if task_uid:
-                self._wait_for_task(client, task_uid)
-            self._stats["pushed"] = len(documents)
-
-            # 处理删除
-            if not recreate:
-                self._remove_deleted(client)
-
-            self._print_summary()
-
-        except ConnectionError as e:
-            self._print(f"❌ {e}", err=True)
-            raise
-        except Exception as e:
-            self._print(f"❌ 索引失败: {e}", err=True)
-            raise
-
+                if recreate:
+                    self._wait(client, client.create_index(target_uid, {"primaryKey": "id"}))
+                    temporary_created = True
+                index = client.index(target_uid)
+                self._configure_index(client, index, len(documents))
+                if recreate:
+                    if documents:
+                        self._wait(client, index.add_documents(documents, primary_key="id"))
+                    self._stats["pushed"] = len(documents)
+                    # 临时索引验收成功才切换，切换失败会回滚本次代次记录。
+                    publication.publish(conn, live_uid, expected, index)
+                    self._wait(client, client.swap_indexes([{"indexes": [live_uid, target_uid]}]))
+                else:
+                    # 即使本轮为零篇也须清理，包含旧库恢复后遗留的孤立 ID。
+                    self._sync_delta(client, index, documents, expected, actual)
+                    publication.publish(conn, live_uid, expected, index)
+                conn.execute(PENDING_INDEX_DDL)
+                conn.execute("DELETE FROM pending_index_sync")
+                conn.commit()
+            except Exception:
+                self._stats["errors"] += 1
+                raise
+            finally:
+                if temporary_created:
+                    self._wait(client, client.delete_index(target_uid))
+        self._print_summary()
         return self._stats
 
-    def _configure_index(self, client: meilisearch.Client):
-        """
-        配置 Meilisearch 索引
+    def _configure_index(self, client, index, document_count, timeout_ms=300_000):
+        settings = {
+            # 分页结果应覆盖本次可检索的全部文档，含增量同步后扩大的资料库。
+            "pagination": {"maxTotalHits": max(1000, document_count)},
+            "searchableAttributes": ["title", "keywords", "abstract", "authors", "researcher", "filename"],
+            "filterableAttributes": ["year", "academic_year", "degree", "doc_type", "researcher", "subtopic", "extension"],
+            "sortableAttributes": ["year", "academic_year"],
+            "localizedAttributes": [{
+                "locales": ["jpn", "cmn"],
+                "attributePatterns": ["title", "keywords", "abstract"],
+            }],
+        }
+        self._wait(client, index.update_settings(settings), timeout_ms=timeout_ms)
 
-        - filterableAttributes: year, subtopic, extension（供 UI 筛选）
-        - searchableAttributes: 标题、关键词、摘要、文件名
-        - 日语分词：设置 localizedAttributes 策略
-        """
-        index = client.index(_INDEX_UID)
-
-        # 可检索字段（权重顺序）
-        index.update_searchable_attributes([
-            "title",
-            "keywords",
-            "abstract",
-            "authors",
-            "researcher",        # M9: 研究者可检索
-            "filename",
-        ])
-
-        # 可筛选字段（M8 新增 academic_year / degree / doc_type）
-        index.update_filterable_attributes([
-            "year",
-            "academic_year",
-            "degree",
-            "doc_type",
-            "researcher",       # M9: 研究者筛选
-            "subtopic",
-            "extension",
-        ])
-
-        # 排序字段
-        index.update_sortable_attributes([
-            "year",
-            "academic_year",
-        ])
-
-        # 日语分词：设置 localizedAttributes 策略
-        # 这将启用 Charabia 的日语 tokenizer
-        try:
-            index.update_localized_attributes([
-                {"locale": "ja", "attributePatterns": ["title", "keywords", "abstract"]},
-                {"locale": "zh", "attributePatterns": ["title", "keywords", "abstract"]},
-            ])
-        except Exception as e:
-            logger.info("localizedAttributes 设置跳过（可能不受当前版本支持）: %s", e)
-
-        self._print("  ✅ 索引配置完成（可检索/可筛选/日语分词）")
-
-    def _build_documents(self) -> List[Dict]:
+    def _build_documents(self, conn, file_id: Optional[int] = None) -> List[Dict]:
         """
         从 SQLite 构建合并 overlay 后的文档列表
 
@@ -207,53 +212,25 @@ class IndexerEngine:
           - title: COALESCE(overlay_corrections.title, auto_metadata.title)
           - 排除 overlay_exclusions 中的文件
         """
-        import sqlite3
-
-        conn = sqlite3.connect(self.config.database.path)
-        conn.row_factory = sqlite3.Row
-
-        rows = conn.execute("""
-            SELECT
-                f.id,
-                f.filename,
-                f.extension,
-                f.path,
-                COALESCE(oc_title.corrected_value, m.title) AS title,
-                CASE
-                    WHEN oc_title.corrected_value IS NOT NULL THEN 'overlay'
-                    ELSE m.title_source
-                END AS title_source,
-                COALESCE(oc_keywords.corrected_value, m.keywords) AS keywords,
-                CASE
-                    WHEN oc_keywords.corrected_value IS NOT NULL THEN 'overlay'
-                    ELSE m.keywords_source
-                END AS keywords_source,
-                COALESCE(oc_year.corrected_value, m.year) AS year,
-                COALESCE(oc_subtopic.corrected_value, m.subtopic) AS subtopic,
-                m.abstract,
-                m.authors,
-                m.extra_metadata,
-                m.academic_year,
-                m.degree,
-                m.doc_type,
-                m.researcher               -- M9: 研究者维度
-            FROM auto_files f
-            JOIN auto_metadata m ON f.id = m.file_id
-            LEFT JOIN overlay_corrections oc_title
-                ON oc_title.file_id = f.id AND oc_title.field_name = 'title'
-            LEFT JOIN overlay_corrections oc_keywords
-                ON oc_keywords.file_id = f.id AND oc_keywords.field_name = 'keywords'
-            LEFT JOIN overlay_corrections oc_year
-                ON oc_year.file_id = f.id AND oc_year.field_name = 'year'
-            LEFT JOIN overlay_corrections oc_subtopic
-                ON oc_subtopic.file_id = f.id AND oc_subtopic.field_name = 'subtopic'
-            WHERE f.status = 'active'
-              AND f.id NOT IN (SELECT file_id FROM overlay_exclusions)
-            ORDER BY f.id
-        """).fetchall()
+        rows = conn.execute(EFFECTIVE_DOCUMENTS + (" AND f.id = ?" if file_id is not None else "") + " ORDER BY f.id",
+            (file_id,) if file_id is not None else ()).fetchall()
 
         documents = []
+        # 老库允许使用显示名称人工修正主题。索引统一使用筛选菜单的配置名。
+        names = {st.name for topic in self.config.topics for st in topic.subtopics}
+        aliases = {}
+        for topic in self.config.topics:
+            for st in topic.subtopics:
+                for lang in ("ja", "zh", "en"):
+                    aliases.setdefault(st.display_name(lang), set()).add(st.name)
+        labels = {alias: next(iter(values)) for alias, values in aliases.items()
+                  if len(values) == 1 and alias not in names}
         for row in rows:
+            tags = []
+            for value in (row["subtopic"] or "").split(","):
+                tag = labels.get(value.strip(), value.strip())
+                if tag and tag not in tags:
+                    tags.append(tag)
             doc = {
                 "id": row["id"],
                 "filename": row["filename"],
@@ -263,98 +240,48 @@ class IndexerEngine:
                 "title_source": row["title_source"],
                 "keywords": row["keywords"] or "[]",
                 "keywords_source": row["keywords_source"],
-                "year": row["year"],
-                "academic_year": row["academic_year"],
+                "year": normalize_year(row["year"]),
+                "academic_year": normalize_year(row["academic_year"]),
                 "degree": row["degree"] or "",
                 "doc_type": row["doc_type"] or "",
                 "researcher": row["researcher"] or "",   # M9: 研究者维度
-                "subtopic": row["subtopic"] or "",
+                # subtopic は配列で投入（複数サブテーマのカンマ区切り文字列だと
+                # `subtopic = 'x'` フィルタが多主题文書にヒットしないため。配列なら包含判定になる）
+                "subtopic": tags,
                 "abstract": row["abstract"] or "",
             }
 
-            # 解析 keywords JSON → 字符串（Meilisearch 可检索）
+            doc["keywords"] = _text_list(row["keywords"])
+            doc["authors"] = _text_list(row["authors"])
             try:
-                kw_list = json.loads(doc["keywords"]) if doc["keywords"] else []
-                doc["keywords"] = " ".join(kw_list) if kw_list else ""
-            except (json.JSONDecodeError, TypeError):
-                doc["keywords"] = ""
-
-            # 解析 authors JSON → 字符串
-            if row["authors"]:
-                try:
-                    authors_list = json.loads(row["authors"])
-                    doc["authors"] = " ".join(authors_list) if isinstance(authors_list, list) else row["authors"]
-                except (json.JSONDecodeError, TypeError):
-                    doc["authors"] = row["authors"] or ""
-            else:
-                doc["authors"] = ""
-
-            # 解析 extra_metadata（获取 note 等信息）
-            if row["extra_metadata"]:
-                try:
-                    extra = json.loads(row["extra_metadata"])
-                    if extra.get("note"):
-                        doc["note"] = extra["note"]
-                except (json.JSONDecodeError, TypeError):
-                    pass
+                extra = json.loads(row["extra_metadata"] or "{}")
+            except (ValueError, TypeError):
+                extra = None
+            if not isinstance(extra, dict):
+                logger.warning("文件 #%s 附加元数据格式异常，跳过可选字段", row["id"])
+            elif isinstance(extra.get("note"), str) and extra["note"]:
+                doc["note"] = extra["note"]
 
             documents.append(doc)
 
-        conn.close()
         return documents
 
-    def _remove_deleted(self, client: meilisearch.Client):
-        """
-        从 Meilisearch 移除：
-        - status='deleted' 的文件
-        - 被 overlay_exclusions 排除的文件
-        """
-        import sqlite3
-
-        conn = sqlite3.connect(self.config.database.path)
-        conn.row_factory = sqlite3.Row
-
-        # 1. 已删除的文件
-        deleted = conn.execute(
-            "SELECT id FROM auto_files WHERE status='deleted'"
-        ).fetchall()
-
-        # 2. 被排除的文件
-        excluded = conn.execute(
-            "SELECT file_id FROM overlay_exclusions"
-        ).fetchall()
-
-        conn.close()
-
-        ids_to_remove = set()
-        for r in deleted:
-            ids_to_remove.add(r["id"])
-        for r in excluded:
-            ids_to_remove.add(r["file_id"])
-
-        if ids_to_remove:
-            client.index(_INDEX_UID).delete_documents(list(ids_to_remove))
-            self._stats["deleted"] = len(ids_to_remove)
-            self._print(f"  🗑️ 从索引移除 {len(ids_to_remove)} 篇文档")
+    def _sync_delta(self, client, index, documents, expected, actual, timeout_ms=300_000):
+        changed = [d for d in documents if actual.get(d["id"]) != expected[d["id"]]]
+        stale = list(actual.keys() - expected.keys())
+        if changed:
+            self._wait(client, index.add_documents(changed, primary_key="id"), timeout_ms=timeout_ms)
+        if stale:
+            self._wait(client, index.delete_documents(stale), timeout_ms=timeout_ms)
+        self._stats.update(pushed=len(changed), deleted=len(stale),
+                           updated=sum(d["id"] in actual for d in changed),
+                           skipped=len(documents) - len(changed))
 
     @staticmethod
-    def _wait_for_task(client: meilisearch.Client, task_uid):
-        """等待 Meilisearch 任务完成"""
-        if not task_uid:
-            return
-        for _ in range(30):
-            try:
-                task = client.get_task(task_uid)
-                status = task.status if hasattr(task, 'status') else str(task)
-                if status == "succeeded":
-                    return
-                if status == "failed":
-                    error = task.error if hasattr(task, 'error') else "unknown"
-                    logger.warning("Meilisearch 任务失败: %s", error)
-                    return
-            except Exception:
-                pass
-            time.sleep(0.5)
+    def _wait(client, submission, timeout_ms=300_000):
+        task = client.wait_for_task(submission.task_uid, timeout_in_ms=timeout_ms, interval_in_ms=100)
+        if task.status != "succeeded":
+            raise RuntimeError(f"Meilisearch task {submission.task_uid}: {task.status} ({task.error})")
 
     # ============================================================
     # 输出
@@ -371,7 +298,7 @@ class IndexerEngine:
         self._print("=" * 50)
         self._print("📊 索引完成")
         self._print(f"   推送:   {s['pushed']}")
-        self._print(f"   更新:   {s['updated']}")
+        self._print(f"   其中更新: {s['updated']}")
         self._print(f"   删除:   {s['deleted']}")
         self._print(f"   错误:   {s['errors']}")
         self._print(f"   耗时:   {elapsed:.1f}s")

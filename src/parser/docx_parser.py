@@ -16,9 +16,10 @@ from src.parser.pdf_parser import (
     _KEYWORD_PATTERNS,
     _STOPWORDS,
     _extract_keywords,
-    _extract_year_from_text,
     _parse_authors,
 )
+from src.parser.front_matter import extract_title, extract_year
+from src.parser.reference_extractor import extract_references_from_paragraphs
 
 logger = logging.getLogger(__name__)
 
@@ -36,13 +37,21 @@ def parse_docx(file_path: str) -> Dict:
     doc = Document(file_path)
 
     # --- 提取全部段落文本 ---
-    paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+    items = [p for p in doc.paragraphs if p.text.strip()]
+    paragraphs = [p.text for p in items]
     full_text = "\n".join(paragraphs)
+
+    # 只看开头段落，避免把文末引用和正文中的年号带入封面。
+    cover = "\n".join(paragraphs[:24])
+    heading = next((p.text for p in items[:12] if p.style and p.style.style_id == "Title"), "")
+    title, title_source = extract_title(heading, doc.core_properties.title)
+    if title is None:
+        title, title_source = extract_title(cover)
 
     if not full_text.strip():
         return {
-            "title": None,
-            "title_source": "inferred",
+            "title": title,
+            "title_source": title_source,
             "keywords": None,
             "keywords_source": None,
             "abstract": None,
@@ -51,26 +60,6 @@ def parse_docx(file_path: str) -> Dict:
             "references": None,
             "note": "DOCX 文件无可提取文本",
         }
-
-    # --- 标题 ---
-    # 优先使用 DOCX 内置属性中的标题（可信）
-    title = None
-    title_source = "inferred"
-    try:
-        core_title = doc.core_properties.title
-        if core_title and len(core_title.strip()) > 10:
-            title = core_title.strip()
-            title_source = "annotated"
-    except Exception:
-        pass
-
-    if title is None:
-        # 从首段提取（推测）
-        for p in paragraphs[:10]:
-            if len(p) >= 10 and not re.match(r"^\d+$", p):
-                title = p.strip()
-                title_source = "inferred"  # 正文推测，非显式标注
-                break
 
     # --- 关键词 ---
     keywords, kw_source = _extract_keywords(full_text)
@@ -113,36 +102,14 @@ def parse_docx(file_path: str) -> Dict:
         intro_text = None
 
     # --- 年份 ---
-    year = _extract_year_from_text(full_text)
+    year, evidence = extract_year(cover)
 
     # --- 作者（从 DOCX 内置属性获取）---
-    authors = None
-    try:
-        core_props = doc.core_properties
-        if core_props.authors:
-            authors = _parse_authors(core_props.authors)
-    except Exception:
-        pass
+    author = doc.core_properties.author
+    authors = _parse_authors(author) if author else None
 
-    # --- 参考文献 ---
-    references = None
-    ref_start = None
-    for i, p in enumerate(paragraphs):
-        if re.match(r"^(参考文献|References|引用文献)\s*$", p.strip()):
-            ref_start = i
-            break
-
-    if ref_start is not None:
-        refs = []
-        for p in paragraphs[ref_start + 1:]:
-            stripped = p.strip()
-            if not stripped:
-                continue
-            if re.match(r"^\d+[\.\)]", stripped) or re.match(r"^\[\d+\]", stripped):
-                refs.append(stripped)
-            elif refs:
-                refs[-1] += " " + stripped
-        references = refs if refs else None
+    # --- 参考文献（统一走 reference_extractor，全文正序、放宽匹配）---
+    references = extract_references_from_paragraphs(paragraphs)
 
     return {
         "title": title,
@@ -154,5 +121,5 @@ def parse_docx(file_path: str) -> Dict:
         "authors": authors,
         "references": references,
         "note": None,
-        "extra": {"intro_text": intro_text},
+        "extra": {"intro_text": intro_text, "year_evidence": evidence},
     }

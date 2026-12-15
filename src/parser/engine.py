@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
 from datetime import datetime
 from typing import Dict, List, Optional
 
+from src.scanner.engine import ScannerEngine
 from src.config import AppConfig
+from src.database.schema import LEGACY_PARSE_FAILURE
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +66,9 @@ class ParserEngine:
         engine.parse_all()       # 强制重新解析全部
     """
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, selected_root: Optional[str] = None):
         self.config = config
+        self.selected_root = selected_root
         self._conn: Optional[sqlite3.Connection] = None
         self._stats = {
             "parsed": 0,
@@ -149,18 +153,14 @@ class ParserEngine:
         Returns:
             list of (id, path, extension) rows
         """
-        if force:
-            cursor = self._conn.execute(
-                "SELECT id, path, extension FROM auto_files "
-                "WHERE status='active' ORDER BY path"
-            )
-        else:
-            cursor = self._conn.execute(
-                "SELECT id, path, extension FROM auto_files "
-                "WHERE status='active' AND last_parsed IS NULL "
-                "ORDER BY path"
-            )
-        return cursor.fetchall()
+        query = ("SELECT f.id, f.path, f.extension, f.hash, f.file_size, f.mtime, f.last_parsed FROM auto_files f "
+                 "WHERE f.status='active'")
+        if not force:
+            query += f" AND (f.last_parsed IS NULL OR {LEGACY_PARSE_FAILURE})"
+        cursor = self._conn.execute(query + " ORDER BY f.path")
+        if self.selected_root is None:
+            return cursor.fetchall()
+        return ScannerEngine(self.config, self.selected_root).filter_scoped_records(cursor)
 
     def _parse_single_file(self, file_row: sqlite3.Row, idx: int, total: int):
         """
@@ -178,9 +178,9 @@ class ParserEngine:
         self._print(f"  [{idx}/{total}] {file_path}")
 
         # --- M8: 路径结构解析（不依赖文件内容，始终执行）---
-        path_data = self._run_path_parsing(file_path)
-
+        path_data = {}
         try:
+            path_data = self._run_path_parsing(file_path)
             # --- 分发到对应解析器 ---
             parse_func = _import_parser(ext)
 
@@ -188,8 +188,16 @@ class ParserEngine:
             result = [None]
             error = [None]
 
+            def check_revision():
+                # 文件可能在扫描与解析之间或解析期间被替换。禁止用新内容覆盖旧 ID。
+                stat = os.stat(file_path)
+                if ((file_row["file_size"] is not None and stat.st_size != file_row["file_size"])
+                        or (file_row["mtime"] is not None and stat.st_mtime != file_row["mtime"])):
+                    raise RuntimeError("文件扫描后已变化，请重新扫描")
+
             def worker():
                 try:
+                    check_revision()
                     # 传递 max_pages / max_slides 给对应解析器
                     if ext == ".pdf":
                         result[0] = parse_func(file_path, max_pages=self.config.parser.pdf_max_pages)
@@ -197,6 +205,7 @@ class ParserEngine:
                         result[0] = parse_func(file_path, max_slides=self.config.parser.pptx_max_slides)
                     else:
                         result[0] = parse_func(file_path)
+                    check_revision()
                 except Exception as e:
                     error[0] = e
 
@@ -209,21 +218,17 @@ class ParserEngine:
                 logger.warning("解析超时 [%s] (%ds)", file_path, timeout)
                 self._print(f"    ⚠️ 超时 ({timeout}s)，已跳过")
                 self._stats["skipped"] += 1
-                # 超时也写入路径数据（路径解析不依赖文件）
-                self._upsert_metadata(file_id, path_data)
-                self._update_last_parsed(file_id)
+                self._record_failure(file_row, path_data)
                 return
 
             if error[0]:
                 raise error[0]
 
             parsed = result[0]
-            if parsed is None:
+            if not parsed:
                 self._print(f"    ⚠️ 解析返回空")
                 self._stats["skipped"] += 1
-                # 空结果也写入路径数据
-                self._upsert_metadata(file_id, path_data)
-                self._update_last_parsed(file_id)
+                self._record_failure(file_row, path_data)
                 return
 
             # --- M8: 合并文件解析结果 + 路径解析结果 ---
@@ -236,22 +241,42 @@ class ParserEngine:
             # M9: 研究者（路径推断）
             merged["researcher"] = path_data.get("researcher")
 
-            # --- UPSERT 到 auto_metadata ---
-            self._upsert_metadata(file_id, merged)
-
-            # --- 更新 last_parsed ---
-            self._update_last_parsed(file_id)
-
-            self._stats["parsed"] += 1
-            self._print(f"    ✓ 解析完成")
-
         except Exception as e:
             logger.warning("解析失败 [%s]: %s", file_path, e)
             self._print(f"    ✗ 解析失败: {e}")
             self._stats["errors"] += 1
-            # 文件解析失败，仍写入路径数据
-            self._upsert_metadata(file_id, path_data)
-            self._update_last_parsed(file_id)
+            self._record_failure(file_row, path_data)
+            return
+
+        with self._conn:
+            if not self._set_parse_state(file_row, datetime.now().isoformat()):
+                self._stats["skipped"] += 1
+                return
+            self._upsert_metadata(file_id, merged)
+            # 记录最后成功解析对应的扫描版本。后续失败只清空待解析标记所用的时间。
+            self._conn.execute("""INSERT INTO successful_parses(file_id,hash,parsed_at)
+                SELECT id,hash,last_parsed FROM auto_files WHERE id=? AND hash IS NOT NULL
+                ON CONFLICT(file_id) DO UPDATE SET hash=excluded.hash,parsed_at=excluded.parsed_at""",
+                (file_id,))
+        self._stats["parsed"] += 1
+        self._print("    ✓ 解析完成")
+
+    def _record_failure(self, row: sqlite3.Row, path_data: Dict) -> None:
+        """保留既有内容。首次失败仅缓存路径字段，留待下次增量解析。"""
+        with self._conn:
+            if self._set_parse_state(row, None):
+                self._conn.execute("""
+                    INSERT INTO auto_metadata(file_id, academic_year, degree, doc_type, researcher)
+                    VALUES (?, ?, ?, ?, ?) ON CONFLICT(file_id) DO NOTHING
+                """, (row["id"], path_data.get("academic_year"), path_data.get("degree"),
+                      path_data.get("doc_type"), path_data.get("researcher")))
+
+    def _set_parse_state(self, row: sqlite3.Row, timestamp: Optional[str]) -> bool:
+        # 读取内容期间若被重扫、重置或已由另一次解析完成，丢弃过期结果。
+        return bool(self._conn.execute("""
+            UPDATE auto_files SET last_parsed=? WHERE id=? AND status='active'
+            AND hash IS ? AND last_parsed IS ?
+        """, (timestamp, row["id"], row["hash"], row["last_parsed"])).rowcount)
 
     def _run_path_parsing(self, file_path: str) -> Dict:
         """M8: 从文件路径推断 academic_year / degree / doc_type"""
@@ -259,14 +284,6 @@ class ParserEngine:
             from src.parser.path_parser import PathParser
             self._path_parser = PathParser(self.config)
         return self._path_parser.parse(file_path)
-
-    def _update_last_parsed(self, file_id: int) -> None:
-        """更新文件的解析时间戳"""
-        now = datetime.now().isoformat()
-        self._conn.execute(
-            "UPDATE auto_files SET last_parsed=? WHERE id=?",
-            (now, file_id),
-        )
 
     def _upsert_metadata(self, file_id: int, data: Dict):
         """

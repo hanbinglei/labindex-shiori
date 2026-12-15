@@ -1,0 +1,13 @@
+# 统一行尾，消除 Windows 上 LF/CRLF 反复转换的告警
+* text=auto eol=lf
+
+# Windows 批处理 / PowerShell 脚本须用 CRLF，否则可能执行异常
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制资源不做行尾处理
+*.exe binary
+*.zip binary
+*.rar binary
+*.db binary
+*.pdf binary

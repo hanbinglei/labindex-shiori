@@ -20,29 +20,14 @@ import logging
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
+from src.parser.front_matter import extract_title, extract_year
+from src.parser.reference_extractor import extract_references, is_reference_header
+
 logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------
 # 常量
 # -----------------------------------------------------------
-# 标题过滤：扫描版 / 页眉 / 日期 / 卷号等不应作为标题
-_TITLE_SKIP_PATTERNS = [
-    r"^\d+$",                              # 纯数字
-    r"^Vol\.?\s*\d",                       # Vol.
-    r"^No\.?\s*\d",                        # No.
-    r"^第[\d]+卷",                         # 第X卷
-    r"^第[\d]+号",                         # 第X号
-    r"^pp?\.?\s*\d",                       # p./pp.
-    r"受付", r"受理", r"投稿",            # 受理日期
-    r"原稿",                               # 原稿
-    r"^\d{4}\s*年",                        # 年份开头
-    r"^\d{4}\s",                           # 数字年份开头
-    r"^[A-Z\s]{10,}$",                     # 全大写短句（可能是学会名）
-    r"日本建築学会", r"日本鋼構造",       # 学会名
-    r"構造工学論文集",                     # 论文集名
-    r"Summaries of Technical",             # 英语摘要标题
-]
-
 # 日文/英文关键词标注模式
 _KEYWORD_PATTERNS = [
     r"キーワード\s*[：:]\s*(.+?)(?:\n|$)",
@@ -50,14 +35,8 @@ _KEYWORD_PATTERNS = [
     r"keyword\s*[：:]\s*(.+?)(?:\n|$)",
 ]
 
-# 参考文献章节标题
-_REF_SECTION_PATTERNS = [
-    r"^参考文献\s*$",
-    r"^参考文献\s",
-    r"^References\s*$",
-    r"^引用文献\s*$",
-    r"^REFERENCES\s*$",
-]
+# 参考文献章节标题判定改由 reference_extractor.is_reference_header 统一负责
+# （PDF/DOCX/PPTX 共享同一套规则，见 reference_extractor.py）
 
 # 摘要章节标题
 _ABSTRACT_PATTERNS = [
@@ -76,10 +55,6 @@ _STOPWORDS = {
     "based", "proposed", "method", "data", "実験", "解析",
     "検討", "評価",
 }
-
-# 最大章节数（从后往前找参考文献时限制搜索范围）
-_MAX_SECTIONS_FOR_REFS = 30
-
 
 def parse_pdf(file_path: str, max_pages: int = 200) -> Dict:
     """
@@ -106,39 +81,43 @@ def parse_pdf(file_path: str, max_pages: int = 200) -> Dict:
     """
     import fitz  # PyMuPDF
 
-    doc = fitz.open(file_path)
-    total_pages = min(doc.page_count, max_pages)
-
-    # --- 获取 PDF 文件元信息 ---
-    pdf_meta = doc.metadata or {}
-    pdf_title = pdf_meta.get("title", "") or ""
-    pdf_author = pdf_meta.get("author", "") or ""
-
-    # --- 逐页提取文本 ---
-    pages_text = []
-    full_text = ""
-    for i in range(total_pages):
-        page = doc[i]
-        text = page.get_text()
-        pages_text.append(text)
-        full_text += text + "\n"
-
-    doc.close()
+    with fitz.open(file_path) as doc:
+        page_count = doc.page_count
+        total_pages = min(page_count, max_pages)
+        pdf_meta = doc.metadata or {}
+        pdf_title = pdf_meta.get("title", "") or ""
+        pdf_author = pdf_meta.get("author", "") or ""
+        pages_text = [doc[i].get_text() for i in range(total_pages)]
+        full_text = "".join(text + "\n" for text in pages_text)
+        # 尾页仅用于参考文献，避免扩大正文提取范围。断开的两段不拼接成一条引文。
+        tail_start = max(total_pages, page_count - 30)
+        tail = "\n".join(doc[i].get_text() for i in range(tail_start, page_count))
+    note = None
+    extra = {"pdf_metadata": pdf_meta}
+    if total_pages < page_count:
+        extra["partial_pdf"] = {"pages": page_count, "head": total_pages, "tail_start": tail_start + 1}
+        note = f"PDF 部分解析 · 1–{total_pages}/{page_count} · 参考文献 +{tail_start + 1}–{page_count}"
+    if tail_start == total_pages:
+        references = extract_references(full_text + tail)
+    else:
+        references = list(dict.fromkeys((extract_references(full_text) or []) +
+                                       (extract_references(tail) or []))) or None
 
     # --- 检查是否有文字层 ---
     if not full_text.strip():
+        pdf_title, source = _extract_title("", pdf_title)
         return {
             "title": pdf_title or None,
-            "title_source": "inferred" if not pdf_title else "annotated",
+            "title_source": source,
             "keywords": None,
             "keywords_source": None,
             "abstract": None,
-            "year": _extract_year_from_text("") or None,
+            "year": None,
             "authors": _parse_authors(pdf_author) if pdf_author else None,
-            "references": None,
-            "has_text_layer": False,
-            "note": "扫描版PDF，无文字层，仅元信息",
-            "extra": {"pdf_metadata": pdf_meta},
+            "references": references,
+            "has_text_layer": bool(tail.strip()),
+            "note": note or "扫描版PDF，无文字层，仅元信息",
+            "extra": extra,
         }
 
     # --- 正常解析 ---
@@ -153,17 +132,14 @@ def parse_pdf(file_path: str, max_pages: int = 200) -> Dict:
     # 3. 摘要
     abstract = _extract_abstract(full_text)
 
-    # 4. 参考文献
-    references = _extract_references(full_text)
-
     # 5. 年份
-    year = _extract_year_from_text(first_page_text + full_text[:2000])
+    year, evidence = extract_year(first_page_text)
 
     # 6. 作者
     authors = _parse_authors(pdf_author) if pdf_author else _extract_authors(first_page_text)
 
     # 7. 提取序论/引言文本（用于 TF-IDF intro_similarity）
-    intro_text = _extract_intro_text(full_text) or abstract
+    intro_text = _extract_intro_text(full_text)
 
     return {
         "title": title,
@@ -175,8 +151,8 @@ def parse_pdf(file_path: str, max_pages: int = 200) -> Dict:
         "authors": authors,
         "references": references,
         "has_text_layer": True,
-        "note": None,
-        "extra": {"pdf_metadata": pdf_meta, "intro_text": intro_text[:2000] if intro_text else None},
+        "note": note,
+        "extra": {**extra, "year_evidence": evidence, "intro_text": intro_text[:2000] if intro_text else None},
     }
 
 
@@ -185,42 +161,7 @@ def parse_pdf(file_path: str, max_pages: int = 200) -> Dict:
 # ============================================================
 
 def _extract_title(first_page_text: str, pdf_title: str) -> Tuple[Optional[str], str]:
-    """
-    从首页文本提取标题
-
-    策略:
-    1. 优先使用 PDF metadata 中的 title（如果合理且非空）
-    2. 从首页文本中取第一段有意义的文字
-    3. 过滤已知干扰模式（页眉、日期、学会名等）
-
-    Returns:
-        (title_text, source_label)
-    """
-    # 优先用 PDF metadata 标题
-    if pdf_title and len(pdf_title) > 10:
-        # 简单验证：不是默认值/占位符
-        if not re.match(r"^(untitled|无题|Microsoft Word|Document)", pdf_title, re.I):
-            return pdf_title.strip(), "annotated"
-
-    # 从首页文本提取
-    lines = first_page_text.strip().split("\n")
-    lines = [l.strip() for l in lines if l.strip()]
-
-    candidates = []
-    for line in lines:
-        # 太短跳过
-        if len(line) < 10:
-            continue
-        # 匹配跳过模式
-        if any(re.search(p, line) for p in _TITLE_SKIP_PATTERNS):
-            continue
-        candidates.append(line)
-
-    if candidates:
-        # 取第一个合理候选（从正文提取的一律标 inferred，非原文显式标注）
-        return candidates[0], "inferred"
-
-    return None, "inferred"
+    return extract_title(first_page_text, pdf_title)
 
 
 # ============================================================
@@ -328,7 +269,7 @@ def _extract_abstract(full_text: str) -> Optional[str]:
         # 检测摘要结束（下一个章节标题）
         if in_abstract:
             # 参考文献/下一个大标题/结论 → 结束
-            if any(re.match(p, stripped) for p in _REF_SECTION_PATTERNS):
+            if is_reference_header(stripped):
                 break
             if re.match(r"^(1\.|Ⅰ|II\s|第)", stripped) and len(stripped) < 50:
                 break
@@ -349,47 +290,8 @@ def _extract_abstract(full_text: str) -> Optional[str]:
 
 
 # ============================================================
-# 参考文献提取
+# 参考文献提取 → 见 reference_extractor.extract_references（共享模块）
 # ============================================================
-
-def _extract_references(full_text: str) -> Optional[List[str]]:
-    """从文本中提取参考文献列表"""
-    lines = full_text.split("\n")
-
-    # 从后往前找参考文献章节
-    ref_start = None
-    for i in range(min(len(lines), _MAX_SECTIONS_FOR_REFS)):
-        idx = len(lines) - 1 - i
-        stripped = lines[idx].strip()
-        if any(re.match(p, stripped) for p in _REF_SECTION_PATTERNS):
-            ref_start = idx
-            break
-
-    if ref_start is None:
-        return None
-
-    # 收集引用条目
-    refs = []
-    current_ref = ""
-    for line in lines[ref_start + 1:]:
-        stripped = line.strip()
-        if not stripped:
-            if current_ref:
-                refs.append(current_ref.strip())
-                current_ref = ""
-            continue
-        # 新编号引用开始
-        if re.match(r"^\d+[\.\)]\s", stripped) or re.match(r"^\[\d+\]", stripped):
-            if current_ref:
-                refs.append(current_ref.strip())
-            current_ref = stripped
-        else:
-            current_ref += " " + stripped
-
-    if current_ref:
-        refs.append(current_ref.strip())
-
-    return refs if refs else None
 
 
 # ============================================================
@@ -397,14 +299,7 @@ def _extract_references(full_text: str) -> Optional[List[str]]:
 # ============================================================
 
 def _extract_year_from_text(text: str) -> Optional[int]:
-    """从文本中提取论文年份"""
-    # 模式1: 西历 4 位数
-    years = re.findall(r"(?:19|20)\d{2}", text)
-    valid = [int(y) for y in years if 1950 < int(y) < 2030]
-    if valid:
-        return max(set(valid), key=valid.count)  # 最频繁的年份
-
-    return None
+    return extract_year(text)[0]
 
 
 # ============================================================
@@ -430,7 +325,6 @@ def _extract_authors(first_page_text: str) -> Optional[List[str]]:
         # 日文作者名模式
         if re.search(r"[\u30a1-\u30f6]+\s[\u30a1-\u30f6]+", stripped):
             return [stripped]
-        if re.search(r"[A-Z][a-z]+\s[A-Z][a-z]+", stripped) and len(stripped) < 60:
-            pass  # 需要更复杂的消歧
+        # 英文姓名は誤検出が多く消歧未実装のため、現状は採用しない
 
     return None

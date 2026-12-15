@@ -17,10 +17,13 @@ import json
 import logging
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from src.config import AppConfig
+from src.database.schema import PENDING_INDEX_DDL, VISIBLE_DOCUMENT_IDS, migrate_overlay_direction, normalize_year
+from src.relation.direction import overlay_view
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +69,7 @@ class OverlayManager:
           2. 验证 field 在允许列表中
           3. 获取原始值（记录用）
           4. UPSERT 到 overlay_corrections
-          5. 标记该文件需要重新索引（last_parsed = NULL）
+          5. 在同一事务登记待同步的索引 ID
 
         Args:
             file_id: auto_files.id
@@ -77,91 +80,116 @@ class OverlayManager:
         Returns:
             {"status": "ok", "field": field, "file_id": file_id, ...}
         """
-        self._connect()
+        with closing(self._open_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
 
-        # 验证 file_id
-        file_row = self._conn.execute(
-            "SELECT id, filename, path FROM auto_files WHERE id=? AND status='active'",
-            (file_id,),
-        ).fetchone()
-        if not file_row:
-            self._close()
-            return {"status": "error", "message": f"文件 ID {file_id} 不存在或非 active 状态"}
+            # 验证 file_id
+            file_row = conn.execute(
+                "SELECT id, filename, path FROM auto_files WHERE id=? AND status='active'",
+                (file_id,),
+            ).fetchone()
+            if not file_row:
+                return {"status": "error", "message": f"文件 ID {file_id} 不存在或非 active 状态"}
 
-        # 验证 field
-        if field not in ALLOWED_FIELDS:
-            self._close()
+            # 验证 field
+            if field not in ALLOWED_FIELDS:
+                return {
+                    "status": "error",
+                    "message": f"不支持的字段: {field}。允许: {', '.join(sorted(ALLOWED_FIELDS))}",
+                }
+
+            # keywords 需要 JSON 验证
+            if field == "keywords":
+                try:
+                    parsed = json.loads(value)
+                    if not isinstance(parsed, list) or not all(isinstance(k, str) for k in parsed):
+                        raise ValueError
+                    value = json.dumps(parsed, ensure_ascii=False)
+                except (json.JSONDecodeError, ValueError):
+                    return {"status": "error", "message": "keywords 必须是 JSON 字符串数组，如 '[\"kw1\",\"kw2\"]'"}
+
+            # year 需要整数验证
+            if field == "year":
+                year = normalize_year(value)
+                if year is None:
+                    return {"status": "error", "message": f"文档年份须为 1 至 9999 的整数，收到: {value}"}
+                value = str(year)
+
+            # 字段来自白名单。重复提交不创建覆盖记录，也不触发重算。
+            original = conn.execute(
+                "SELECT title, keywords, year, subtopic, researcher FROM auto_metadata WHERE file_id=?",
+                (file_id,),
+            ).fetchone()
+            if not original:
+                return {"status": "error", "message": "文件尚未解析"}
+            original_value = original[field]
+            previous = conn.execute(
+                "SELECT corrected_value FROM overlay_corrections WHERE file_id=? AND field_name=?",
+                (file_id, field),
+            ).fetchone()
+            current = previous[0] if previous else original_value
+            same = str(current or "").strip() == value.strip()
+            if field == "keywords":
+                try:
+                    same = json.loads(current or "[]") == parsed
+                except (ValueError, TypeError):
+                    pass
+            if same:
+                return {"status": "ok", "file_id": file_id, "field": field, "unchanged": True}
+
+            now = datetime.now().isoformat()
+
+            # UPSERT
+            conn.execute(
+                """
+                INSERT INTO overlay_corrections
+                    (file_id, field_name, corrected_value, original_value, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_id, field_name) DO UPDATE SET
+                    corrected_value=excluded.corrected_value,
+                    original_value=excluded.original_value,
+                    updated_at=excluded.updated_at
+                """,
+                (file_id, field, value, original_value, now, now),
+            )
+
+            # 标记需要重新索引
+            self._refresh(conn, file_id, field)
+
             return {
-                "status": "error",
-                "message": f"不支持的字段: {field}。允许: {', '.join(sorted(ALLOWED_FIELDS))}",
+                "status": "ok",
+                "file_id": file_id,
+                "field": field,
+                "value": value,
+                "original": original_value,
+                "updated_at": now,
             }
 
-        # keywords 需要 JSON 验证
-        if field == "keywords":
-            try:
-                parsed = json.loads(value)
-                if not isinstance(parsed, list):
-                    raise ValueError
-                value = json.dumps(parsed, ensure_ascii=False)
-            except (json.JSONDecodeError, ValueError):
-                self._close()
-                return {"status": "error", "message": "keywords 必须是 JSON 字符串数组，如 '[\"kw1\",\"kw2\"]'"}
+    def _refresh(self, conn, file_id, field=None):
+        if field in ("title", "keywords", "subtopic"):
+            from src.indexer.classifier import classify_documents
+            classify_documents(conn, self.config, file_id)
+        self._queue_index_sync(conn, file_id)
+        if field != "subtopic":
+            # 研究者共享代表文本，排除单篇也会改变其他文档的 IDF。
+            from src.relation.engine import RelationEngine
+            RelationEngine(self.config, quiet=True).rebuild_in_transaction(conn)
 
-        # year 需要整数验证
-        if field == "year":
-            try:
-                int(value)
-            except ValueError:
-                self._close()
-                return {"status": "error", "message": f"year 必须是整数，收到: {value}"}
-
-        # 获取原始值
-        original = self._conn.execute(
-            "SELECT title, keywords, year, subtopic FROM auto_metadata WHERE file_id=?",
-            (file_id,),
-        ).fetchone()
-
-        original_value = None
-        if original:
-            if field == "keywords":
-                original_value = original["keywords"]
-            elif field == "year":
-                original_value = str(original["year"]) if original["year"] else None
-            elif field == "title":
-                original_value = original["title"]
-            elif field == "subtopic":
-                original_value = original["subtopic"]
-
-        now = datetime.now().isoformat()
-
-        # UPSERT
-        self._conn.execute(
-            """
-            INSERT INTO overlay_corrections
-                (file_id, field_name, corrected_value, original_value, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(file_id, field_name) DO UPDATE SET
-                corrected_value=excluded.corrected_value,
-                original_value=excluded.original_value,
-                updated_at=excluded.updated_at
-            """,
-            (file_id, field, value, original_value, now, now),
-        )
-
-        # 标记需要重新索引
-        self._mark_dirty(file_id)
-
-        self._conn.commit()
-        self._close()
-
-        return {
-            "status": "ok",
-            "file_id": file_id,
-            "field": field,
-            "value": value,
-            "original": original_value,
-            "updated_at": now,
-        }
+    def restore(self, file_id, field):
+        """移除单个覆盖，回到最新自动值，不回填过时的 original_value。"""
+        if field not in ALLOWED_FIELDS:
+            return {"status": "error", "message": "不支持的字段"}
+        with closing(self._open_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed = conn.execute(
+                "DELETE FROM overlay_corrections WHERE file_id=? AND field_name=? "
+                "AND EXISTS (SELECT 1 FROM auto_files WHERE id=? AND status='active')",
+                (file_id, field, file_id),
+            ).rowcount
+            if not changed:
+                return {"status": "error", "message": "未找到可恢复的修正"}
+            self._refresh(conn, file_id, field)
+            return {"status": "ok", "file_id": file_id, "field": field}
 
     def exclude(self, file_id: int, reason: str = "") -> Dict:
         """
@@ -174,25 +202,23 @@ class OverlayManager:
         Returns:
             {"status": "ok", "file_id": file_id, ...}
         """
-        self._connect()
+        with closing(self._open_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
 
-        file_row = self._conn.execute(
-            "SELECT id, filename FROM auto_files WHERE id=?", (file_id,)
-        ).fetchone()
-        if not file_row:
-            self._close()
-            return {"status": "error", "message": f"文件 ID {file_id} 不存在"}
+            file_row = conn.execute(
+                "SELECT id, filename FROM auto_files WHERE id=? AND status='active'", (file_id,)
+            ).fetchone()
+            if not file_row:
+                return {"status": "error", "message": f"文件 ID {file_id} 不存在"}
 
-        self._conn.execute(
-            "INSERT OR IGNORE INTO overlay_exclusions (file_id, reason) VALUES (?, ?)",
-            (file_id, reason),
-        )
+            conn.execute(
+                "INSERT OR IGNORE INTO overlay_exclusions (file_id, reason) VALUES (?, ?)",
+                (file_id, reason),
+            )
 
-        self._mark_dirty(file_id)
-        self._conn.commit()
-        self._close()
+            self._refresh(conn, file_id)
 
-        return {"status": "ok", "file_id": file_id, "action": "excluded", "reason": reason}
+            return {"status": "ok", "file_id": file_id, "action": "excluded", "reason": reason}
 
     def include(self, file_id: int) -> Dict:
         """
@@ -204,17 +230,19 @@ class OverlayManager:
         Returns:
             {"status": "ok", "file_id": file_id, ...}
         """
-        self._connect()
+        with closing(self._open_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
 
-        self._conn.execute(
-            "DELETE FROM overlay_exclusions WHERE file_id=?", (file_id,)
-        )
+            if not conn.execute("SELECT 1 FROM auto_files WHERE id=? AND status='active'", (file_id,)).fetchone():
+                return {"status": "error", "message": f"文件 ID {file_id} 不存在"}
 
-        self._mark_dirty(file_id)
-        self._conn.commit()
-        self._close()
+            conn.execute(
+                "DELETE FROM overlay_exclusions WHERE file_id=?", (file_id,)
+            )
 
-        return {"status": "ok", "file_id": file_id, "action": "included"}
+            self._refresh(conn, file_id)
+
+            return {"status": "ok", "file_id": file_id, "action": "included"}
 
     def add_relation(self, file_id_a: int, file_id_b: int,
                      relation_type: str = "related", note: str = "") -> Dict:
@@ -232,35 +260,54 @@ class OverlayManager:
         """
         self._connect()
 
-        if relation_type not in ALLOWED_RELATION_TYPES:
+        if any(type(fid) is not int or not 0 < fid < 2**63 for fid in (file_id_a, file_id_b)):
+            self._close()
+            return {"status": "error", "message": "关联两端必须是有效的文档 ID"}
+        if file_id_a == file_id_b:
+            self._close()
+            return {"status": "error", "message": "不能关联文档自身"}
+        if not isinstance(note, str):
+            self._close()
+            return {"status": "error", "message": "备注必须是文本"}
+        if not isinstance(relation_type, str) or relation_type not in ALLOWED_RELATION_TYPES:
             self._close()
             return {
                 "status": "error",
                 "message": f"不支持的关联类型: {relation_type}。允许: {', '.join(sorted(ALLOWED_RELATION_TYPES))}",
             }
 
-        # 确保 a < b（schema 约束）
-        if file_id_a > file_id_b:
-            file_id_a, file_id_b = file_id_b, file_id_a
+        # 输入类型相对第一个实参；排序键仅用于唯一约束。
+        citing = {"cites": file_id_a, "cited_by": file_id_b}.get(relation_type)
+        file_id_a, file_id_b = sorted((file_id_a, file_id_b))
+        stored_type = relation_type
+        if citing is not None:
+            stored_type = "cites" if citing == file_id_a else "cited_by"
 
         try:
+            # CLI 可直接打开尚未迁移的旧库，并发写入时串行检查列。
+            self._conn.execute("BEGIN IMMEDIATE")
+            endpoints = self._conn.execute(VISIBLE_DOCUMENT_IDS + " AND f.id IN (?, ?)",
+                                           (file_id_a, file_id_b)).fetchall()
+            if len(endpoints) != 2:
+                return {"status": "error", "message": "关联两端都必须是可见文档"}
+            migrate_overlay_direction(self._conn)
             cur = self._conn.execute(
                 """
                 INSERT INTO overlay_relations
-                    (file_id_a, file_id_b, relation_type, note)
-                VALUES (?, ?, ?, ?)
+                    (file_id_a, file_id_b, relation_type, note, citing_file_id)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (file_id_a, file_id_b, relation_type, note),
+                (file_id_a, file_id_b, stored_type, note, citing),
             )
             relation_id = cur.lastrowid
-            self._mark_dirty(file_id_a)
-            self._mark_dirty(file_id_b)
             self._conn.commit()
-            self._close()
             return {"status": "ok", "relation_id": relation_id, "type": relation_type}
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+                return {"status": "error", "message": "该关联关系已存在"}
+            raise
+        finally:
             self._close()
-            return {"status": "error", "message": "该关联关系已存在"}
 
     def remove_relation(self, relation_id: int) -> Dict:
         """删除关联关系"""
@@ -318,18 +365,21 @@ class OverlayManager:
         # overlay_relations
         relations = []
         for row in conn.execute(
-            """
-            SELECT r.id, r.file_id_a, r.file_id_b, r.relation_type, r.note, r.created_at
+            f"""
+            SELECT r.*
             FROM overlay_relations r
-            WHERE r.file_id_a=? OR r.file_id_b=?
+            WHERE (r.file_id_a=? OR r.file_id_b=?) AND r.file_id_a < r.file_id_b
+              AND r.file_id_a IN ({VISIBLE_DOCUMENT_IDS}) AND r.file_id_b IN ({VISIBLE_DOCUMENT_IDS})
             ORDER BY r.id
             """,
             (file_id, file_id),
         ).fetchall():
+            view = overlay_view(row, file_id)
             relations.append({
                 "id": row["id"],
                 "with_file": row["file_id_b"] if row["file_id_a"] == file_id else row["file_id_a"],
-                "type": row["relation_type"],
+                "type": view.pop("relation_type"),
+                **view,
                 "note": row["note"],
                 "created": row["created_at"],
             })
@@ -383,18 +433,25 @@ class OverlayManager:
     # 内部
     # ============================================================
 
+    def _open_connection(self):
+        conn = sqlite3.connect(self.config.database.path, timeout=2)
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.row_factory = sqlite3.Row
+        return conn
+
     def _connect(self):
-        self._conn = sqlite3.connect(self.config.database.path)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = self._open_connection()
 
     def _close(self):
         if self._conn:
             self._conn.close()
             self._conn = None
 
-    def _mark_dirty(self, file_id: int):
-        """标记文件需要重新索引/解析"""
-        self._conn.execute(
-            "UPDATE auto_files SET last_parsed=NULL WHERE id=?",
+    @staticmethod
+    def _queue_index_sync(conn, file_id: int):
+        # CLI 也可能直接打开尚未升级的库。
+        conn.execute(PENDING_INDEX_DDL)
+        conn.execute(
+            "INSERT OR IGNORE INTO pending_index_sync(file_id) VALUES (?)",
             (file_id,),
         )

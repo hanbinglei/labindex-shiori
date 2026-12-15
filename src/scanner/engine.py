@@ -70,8 +70,9 @@ class ScannerEngine:
         stats = engine.scan_full()          # 全量
     """
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, selected_root: Optional[str] = None):
         self.config = config
+        self.selected_root = os.path.abspath(selected_root) if selected_root else None
         self.stats = ScanStats()
 
         # 已扫描的文件路径集合（用于检测删除）
@@ -131,12 +132,16 @@ class ScannerEngine:
 
         try:
             # 加载数据库现有记录（path → record 字典）
+            self._conn.execute("BEGIN IMMEDIATE")
             db_records = self._load_db_records()
+            complete_roots = []
 
             # 遍历每个 SCAN_ROOT
-            for root_idx, root in enumerate(self.config.scan_roots):
+            for root_idx, root, apply_year_filter in self._scan_scopes():
                 self._current_root_idx = root_idx
-                self._print(f"\n📂 扫描根目录 [{root_idx}]: {root}")
+                self._print(f"\n📂 扫描目录 [{root_idx}]: {root}")
+                if apply_year_filter:
+                    self._print(f"   仅遍历一级目录名匹配 {self._top_filter().pattern} 的目录")
 
                 # 检查根目录是否可访问
                 if not os.path.isdir(root):
@@ -145,10 +150,14 @@ class ScannerEngine:
                     continue
 
                 # 递归遍历
-                self._walk_root(root, root_idx, db_records, force_rehash)
+                errors = self.stats.total_errors
+                self._walk_root(root, root_idx, db_records, force_rehash, apply_year_filter)
+                if self.stats.total_errors == errors and os.path.isdir(root):
+                    complete_roots.append((os.path.abspath(root), apply_year_filter))
+                else:
+                    self._print(f"   根目录未完整扫描，保留历史文件状态: {root}", err=True)
 
-            # 检测删除：DB 有但遍历未见 → status='deleted'
-            self._detect_deletions(db_records)
+            self._detect_deletions(db_records, complete_roots)
 
             # 提交事务
             self._conn.commit()
@@ -172,71 +181,89 @@ class ScannerEngine:
                 self._conn.close()
                 self._conn = None
 
+    def _scan_scopes(self):
+        """年度规则相对于配置的资料总目录；选择子目录时保持同一过滤范围。"""
+        pattern = self._top_filter()
+        if self.selected_root is None:
+            return [(i, root, bool(pattern) and not pattern.match(os.path.basename(os.path.normpath(root))))
+                    for i, root in enumerate(self.config.scan_roots)]
+
+        selected = self.selected_root
+        parents = [(i, os.path.abspath(root)) for i, root in enumerate(self.config.scan_roots)
+                   if self._is_path_in_scope(selected, root)]
+        if not parents:
+            # --root 也可显式指定独立资料目录，保留原有单独扫描入口。
+            return [(0, selected, bool(pattern) and not pattern.match(os.path.basename(selected)))]
+        idx, parent = max(parents, key=lambda pair: len(pair[1]))
+        at_parent = os.path.normcase(parent) == os.path.normcase(selected)
+        parent_filters_years = bool(pattern) and not pattern.match(os.path.basename(parent))
+        if at_parent:
+            return [(idx, selected, parent_filters_years)]
+        parts = os.path.relpath(selected, parent).split(os.sep)
+        if parent_filters_years:
+            if not pattern.match(parts[0]):
+                raise ValueError(f"所选目录超出配置的年度范围：{selected}")
+        if any(self._should_exclude(part) or self._should_skip_data_dir(part) for part in parts):
+            raise ValueError(f"所选目录在配置的排除范围内：{selected}")
+        return [(idx, selected, False)]
+
+    def filter_scoped_records(self, rows):
+        """为选目录解析筛出本次扫描覆盖的历史记录，无需访问原件。"""
+        scopes = self._scan_scopes()
+        return [row for row in rows if any(
+            self._covers_file(row["path"], row["extension"], root, filter_year)
+            for _, root, filter_year in scopes
+        )]
+
+    def _covers_file(self, path, extension, root, filter_year):
+        if extension not in self.config.scanner.supported_extensions or not self._is_path_in_scope(path, root):
+            return False
+        dirs = os.path.relpath(path, root).split(os.sep)[:-1]
+        if filter_year and (not dirs or not self._top_filter().match(dirs[0])):
+            return False
+        return not any(self._should_exclude(d) or self._should_skip_data_dir(d) for d in dirs)
+
     def _walk_root(
         self,
         root: str,
         root_idx: int,
         db_records: Dict[str, dict],
         force_rehash: bool,
+        apply_year_filter: bool,
     ) -> None:
         """递归遍历一个扫描根目录，支持两层目录过滤"""
         root = os.path.abspath(root)
 
-        # 获取顶层过滤配置
-        cfg = self.config.scanner
-        top_pattern = cfg.top_level_year_pattern  # e.g. r"^\d{6}_"
+        top_re = self._top_filter() if apply_year_filter else None
 
-        # 如果开启了顶层过滤，只遍历匹配的目录
-        if top_pattern:
+        def read_error(exc: OSError):
+            self.stats.total_errors += 1
+            self._print(f"   无法遍历目录: {exc}", err=True)
+
+        for dirpath, dirnames, filenames in os.walk(root, onerror=read_error):
+            if top_re and dirpath == root:
+                dirnames[:] = [d for d in dirnames if top_re.match(d)
+                               and not self._should_exclude(d) and not self._should_skip_data_dir(d)]
+                if not dirnames:
+                    self._print("   未找到匹配的顶层目录，跳过删除判定", err=True)
+                    self.stats.total_errors += 1
+                continue
+            dirnames[:] = [
+                d for d in dirnames
+                if not self._should_exclude(d) and not self._should_skip_data_dir(d)
+            ]
+            for filename in filenames:
+                self._process_file(os.path.join(dirpath, filename), root, root_idx,
+                                   db_records, force_rehash)
+
+    def _top_filter(self):
+        pattern = self.config.scanner.top_level_year_pattern
+        if pattern:
             try:
-                top_re = re.compile(top_pattern)
+                return re.compile(pattern)
             except re.error:
-                top_re = re.compile(r"^\d{6}_")  # fallback
-
-            # 列出根目录下的一级子目录
-            try:
-                all_entries = os.listdir(root)
-            except PermissionError:
-                self._print(f"   ❌ 无权限读取: {root}", err=True)
-                return
-
-            matched_dirs = []
-            for entry in sorted(all_entries):
-                entry_path = os.path.join(root, entry)
-                if os.path.isdir(entry_path):
-                    if top_re.match(entry):
-                        matched_dirs.append(entry)
-                    else:
-                        self._print(f"   [跳过顶层] {entry}")
-
-            if not matched_dirs:
-                self._print(f"   ⚠️ 没有匹配的届文件夹（需匹配: {top_pattern})")
-                return
-
-            for subdir in matched_dirs:
-                sub_path = os.path.join(root, subdir)
-                self._print(f"   [扫描届] {subdir}")
-                for dirpath, dirnames, filenames in os.walk(sub_path):
-                    # 同时应用标准排除 + 数据目录跳过
-                    dirnames[:] = [
-                        d for d in dirnames
-                        if not self._should_exclude(d)
-                        and not self._should_skip_data_dir(d)
-                    ]
-                    for filename in filenames:
-                        full_path = os.path.join(dirpath, filename)
-                        self._process_file(full_path, root, root_idx, db_records, force_rehash)
-        else:
-            # 未开启过滤：原有逻辑
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [
-                    d for d in dirnames
-                    if not self._should_exclude(d)
-                    and not self._should_skip_data_dir(d)
-                ]
-                for filename in filenames:
-                    full_path = os.path.join(dirpath, filename)
-                    self._process_file(full_path, root, root_idx, db_records, force_rehash)
+                return re.compile(r"^\d{6}_")
+        return None
 
     # ============================================================
     # 路径范围护栏
@@ -246,17 +273,12 @@ class ScannerEngine:
     def _is_path_in_scope(full_path: str, root: str) -> bool:
         """
         校验文件路径是否在 SCAN_ROOT 范围内
-        使用 normpath + startswith 做前缀匹配，兼容 UNC 路径
-
-        Returns:
-            True  → 安全，在范围内
-            False → 跳过（不在范围内）
+        按路径组件比较，支持驱动器根目录、大小写和 UNC。
         """
         try:
-            abs_path = os.path.normpath(os.path.abspath(full_path))
-            abs_root = os.path.normpath(os.path.abspath(root))
-            # UNC 路径下 commonpath 可能抛 ValueError，用 startswith 替代
-            return abs_path == abs_root or abs_path.startswith(abs_root + os.sep)
+            path = os.path.normcase(os.path.abspath(full_path))
+            base = os.path.normcase(os.path.abspath(root))
+            return os.path.commonpath((path, base)) == base
         except (ValueError, OSError):
             return False
 
@@ -266,7 +288,8 @@ class ScannerEngine:
 
     def _should_exclude(self, dir_name: str) -> bool:
         """检查目录名是否在排除列表中"""
-        return dir_name in self.config.scanner.exclude_dirs
+        name = os.path.normcase(dir_name)
+        return any(name == os.path.normcase(item) for item in self.config.scanner.exclude_dirs)
 
     def _should_skip_data_dir(self, dir_name: str) -> bool:
         """
@@ -279,7 +302,7 @@ class ScannerEngine:
         # 去掉开头的圈数字标记（①②③④⑤等）
         stripped = re.sub(r"^[①②③④⑤⑥⑦⑧⑨⑩]+", "", dir_name).strip()
         for pat in patterns:
-            if re.search(pat, stripped):
+            if re.search(pat, stripped, re.IGNORECASE if os.name == "nt" else 0):
                 return True
         return False
 
@@ -313,7 +336,10 @@ class ScannerEngine:
             return
 
         self.stats.total_found += 1
-        self._seen_paths.add(full_path)
+        path_key = os.path.normcase(full_path)
+        if path_key in self._seen_paths:
+            return
+        self._seen_paths.add(path_key)
 
         try:
             # --- 2. 只读 stat 获取文件信息 ---
@@ -349,7 +375,7 @@ class ScannerEngine:
                 return
 
             # --- 4. 查询数据库历史记录 ---
-            db_rec = db_records.get(full_path)
+            db_rec = db_records.get(path_key)
 
             if db_rec is None:
                 # === 新增文件 ===
@@ -357,15 +383,21 @@ class ScannerEngine:
                 self._insert_file(full_path, filename, extension, file_size, mtime, file_hash, root_idx)
                 self.stats.total_new += 1
 
+            elif db_rec["status"] == "deleted":
+                # 回到相同路径时更新原行，保留人工数据引用的 ID。
+                new_hash = self._hash_file(full_path)
+                self._update_file(db_rec["path"], file_size, mtime, new_hash)
+                self.stats.total_changed += 1
+
             elif force_rehash:
                 # === 全量模式：强制重新计算 hash ===
                 new_hash = self._hash_file(full_path)
                 if new_hash != db_rec["hash"]:
-                    self._update_file(full_path, file_size, mtime, new_hash)
+                    self._update_file(db_rec["path"], file_size, mtime, new_hash)
                     self.stats.total_changed += 1
                 else:
                     # hash 未变，只更新时间戳
-                    self._update_file_touch(full_path, mtime)
+                    self._update_file_touch(db_rec["path"], mtime)
                     self.stats.total_unchanged += 1
 
             else:
@@ -377,11 +409,11 @@ class ScannerEngine:
                     # mtime 或 size 变了 → 需要重新 hash
                     new_hash = self._hash_file(full_path)
                     if new_hash != db_rec["hash"]:
-                        self._update_file(full_path, file_size, mtime, new_hash)
+                        self._update_file(db_rec["path"], file_size, mtime, new_hash)
                         self.stats.total_changed += 1
                     else:
                         # 内容没变但 mtime 变了（touch、copy 等操作）
-                        self._update_file_touch(full_path, mtime)
+                        self._update_file_touch(db_rec["path"], mtime)
                         self.stats.total_unchanged += 1
 
             # --- 4. 进度输出 ---
@@ -430,22 +462,26 @@ class ScannerEngine:
     # 删除检测
     # ============================================================
 
-    def _detect_deletions(self, db_records: Dict[str, dict]) -> None:
-        """
-        遍历数据库中有记录但本次遍历未见的文件 → 标记 status='deleted'
-        """
-        now = datetime.now().isoformat()
-        deleted_count = 0
-
-        for path, rec in db_records.items():
-            if rec["status"] == "active" and path not in self._seen_paths:
-                self._conn.execute(
-                    "UPDATE auto_files SET status=?, last_seen=? WHERE path=?",
-                    ("deleted", now, path),
-                )
-                deleted_count += 1
-
-        self.stats.total_deleted = deleted_count
+    def _detect_deletions(self, db_records: Dict[str, dict], complete_roots: List[Tuple[str, bool]]) -> None:
+        """只在完整遍历、过滤规则覆盖且再次确认缺失时，将原行标记为删除。"""
+        for key, rec in db_records.items():
+            if rec["status"] != "active" or key in self._seen_paths:
+                continue
+            path = rec["path"]
+            for root, apply_year_filter in complete_roots:
+                if not self._covers_file(path, rec["extension"], root, apply_year_filter):
+                    continue
+                try:
+                    os.stat(path)
+                except FileNotFoundError:
+                    # 即使遍历成功，复核时根也可能已断线。
+                    if os.path.isdir(root):
+                        self._conn.execute("UPDATE auto_files SET status='deleted' WHERE path=?", (path,))
+                        self.stats.total_deleted += 1
+                except OSError as exc:
+                    self.stats.total_errors += 1
+                    self._print(f"   无法确认文件状态: {exc}", err=True)
+                break
 
     # ============================================================
     # 数据库操作
@@ -453,18 +489,18 @@ class ScannerEngine:
 
     def _load_db_records(self) -> Dict[str, dict]:
         """
-        加载所有 active 文件的 DB 记录（path → dict）
+        加载现有及已删除文件的 DB 记录（path → dict）
         用于快速比对和删除检测
 
-        注意：一次性加载全部 active 记录到内存。
+        注意：一次性加载全部记录到内存。
         当前量级（数千文件）完全可行；若未来扩展到数万级以上，
         可改为分批查询或 SQLite 临时表。
         """
         cursor = self._conn.execute(
             "SELECT path, filename, extension, file_size, mtime, hash, status "
-            "FROM auto_files WHERE status = 'active'"
+            "FROM auto_files WHERE status IN ('active', 'deleted')"
         )
-        return {row["path"]: dict(row) for row in cursor.fetchall()}
+        return {os.path.normcase(row["path"]): dict(row) for row in cursor.fetchall()}
 
     def _insert_file(
         self,
@@ -480,7 +516,7 @@ class ScannerEngine:
         now = datetime.now().isoformat()
         self._conn.execute(
             """
-            INSERT OR REPLACE INTO auto_files
+            INSERT INTO auto_files
                 (path, filename, extension, file_size, mtime, hash,
                  status, scan_root_index, first_seen, last_seen)
             VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
@@ -496,17 +532,9 @@ class ScannerEngine:
         mtime: float,
         file_hash: str,
     ) -> None:
-        """更新已变更文件（同时标记需要重新解析）"""
-        now = datetime.now().isoformat()
-        self._conn.execute(
-            """
-            UPDATE auto_files
-            SET file_size=?, mtime=?, hash=?, last_seen=?,
-                status='active', last_parsed=NULL
-            WHERE path=?
-            """,
-            (file_size, mtime, file_hash, now, path),
-        )
+        """内容变化时分离新旧版本，相同内容恢复原有身份。"""
+        from src.scanner.revisions import register_change
+        register_change(self._conn, path, file_size, mtime, file_hash, datetime.now().isoformat())
 
     def _update_file_touch(self, path: str, mtime: float) -> None:
         """仅更新时间戳（hash 未变时使用）"""
@@ -536,6 +564,6 @@ class ScannerEngine:
         self._print(f"   ├ 变更:       {s.total_changed}")
         self._print(f"   ├ 未变化:     {s.total_unchanged}")
         self._print(f"   ├ 删除:       {s.total_deleted}")
-        self._print(f"   └ 跳过/错误:  {s.total_skipped}")
+        self._print(f"   └ 跳过:       {s.total_skipped}（错误: {s.total_errors}）")
         self._print(f"   耗时:         {s.elapsed}")
         self._print("=" * 50)

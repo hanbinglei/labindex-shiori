@@ -1,0 +1,53 @@
+name: Package v0.22.0
+on:
+  push:
+    branches: ['package/v0.22.0-502706521']
+permissions:
+  contents: write
+jobs:
+  upload:
+    if: github.repository == 'hanbinglei/labindex-shiori' && github.actor == 'hanbinglei'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: '31da21cbaacd7e4220a9a479b7e944c2fbdcf67a'
+          persist-credentials: false
+      - name: Build and compare every file with the tested package
+        shell: bash
+        run: |
+          curl -fsSL --retry 2 https://github.com/meilisearch/meilisearch/releases/download/v1.60.2/meilisearch-windows-amd64.exe -o meilisearch.exe
+          echo '30420749cf7b1f571f8225a56288871b8c33e2b7fb7e7f36ef2c138880c7e12f  meilisearch.exe' | sha256sum -c
+          for license in LICENSE-MIT LICENSE-OPENLDAP; do
+            curl -fsSL --retry 2 "https://raw.githubusercontent.com/meilisearch/meilisearch/v1.60.2/$license" -o "$license"
+          done
+          python3 scripts/package_release.py Shiori-Lite-v0.22.0.zip --lite
+          python3 scripts/package_release.py Shiori-Source-v0.22.0.zip --source
+          python3 scripts/package_release.py Shiori-Windows-x64-v0.22.0.zip
+          python3 - <<'PY'
+          from zipfile import ZipFile,ZIP_DEFLATED
+          with ZipFile('Shiori-Windows-x64-v0.22.0.zip','a',ZIP_DEFLATED) as z:
+           for name in ['LICENSE-MIT','LICENSE-OPENLDAP']:
+            z.write(name,'LabIndex Shiori/LICENSES/Meilisearch/'+name)
+           z.writestr('LabIndex Shiori/LICENSES/Meilisearch/SOURCE.txt','Meilisearch Community v1.60.2, Windows x64\nhttps://github.com/meilisearch/meilisearch/releases/download/v1.60.2/meilisearch-windows-amd64.exe\nSHA256 30420749cf7b1f571f8225a56288871b8c33e2b7fb7e7f36ef2c138880c7e12f\n')
+          PY
+
+          python3 - <<'PYTHON'
+          import hashlib,zipfile
+          for name, expected in {'Shiori-Lite-v0.22.0.zip': '2c675230a2bddaccf92ffc4b5dd2810d1d2706d0a749962d11fe3492090f8d10', 'Shiori-Source-v0.22.0.zip': '564a61111dbd61a0401236592e18da39972e8fe719a0f3a0bec6727c11d3198e', 'Shiori-Windows-x64-v0.22.0.zip': 'abcea41cc0ef5a7398c6218c8ada36aeb6116befb79b8804fcc110c60fab45a9'}.items():
+              d=hashlib.sha256()
+              with zipfile.ZipFile(name) as z:
+                  for n in sorted(z.namelist()):
+                      if not n.endswith('/'):
+                          with z.open(n) as f: d.update(n.encode()+b'\0'+hashlib.file_digest(f,'sha256').digest())
+              if d.hexdigest()!=expected: raise ValueError(name)
+              print('Verified package contents',name)
+          PYTHON
+      - name: Attach only to draft 502706521
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api repos/hanbinglei/labindex-shiori/releases/502706521 | jq -e '.draft and .tag_name == "v0.22.0" and .target_commitish == "31da21cbaacd7e4220a9a479b7e944c2fbdcf67a" and (.assets | length) == 0'
+          gh release upload v0.22.0 --repo hanbinglei/labindex-shiori Shiori-Lite-v0.22.0.zip Shiori-Source-v0.22.0.zip Shiori-Windows-x64-v0.22.0.zip
